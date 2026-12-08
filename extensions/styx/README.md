@@ -1,6 +1,7 @@
 # styx — OpenClaw plugin (TypeScript)
 
-Подготовленная версия плагина: **0.8.0**, ещё не опубликована.
+Версия плагина: **0.8.0**; репозиторный релиз
+[`v1.0.18`](https://github.com/colibri11/styx/releases/tag/v1.0.18).
 Требуется Node **>=24.16.0 <25 или >=26.1.0**; Node 22 и 25 не поддерживаются.
 
 OpenClaw plugin под `~/.openclaw/plugins/styx/`. Подключает Styx-core
