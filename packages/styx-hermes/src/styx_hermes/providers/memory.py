@@ -15,6 +15,7 @@ import logging
 from typing import Any
 
 from styx_hermes import _agent_session, _hermes_path
+from styx_hermes._profile import profile_config, profile_key, profile_value
 
 _hermes_path.ensure_on_path()
 from agent.memory_provider import MemoryProvider  # noqa: E402
@@ -49,6 +50,7 @@ class StyxMemoryProvider(MemoryProvider):
         self._client: StyxCoreClient | None = None
         self._agent_id: str | None = None
         self._tool_schemas: list[dict[str, Any]] = []
+        self._hermes_home: str | None = None
 
     # ── identity ────────────────────────────────────────────────────────
 
@@ -60,8 +62,13 @@ class StyxMemoryProvider(MemoryProvider):
         # Не делаем HTTP probe — это вызывается в Hermes-loop'е.
         # Конфиг либо есть (STYX_DAEMON_URL / STYX_DATABASE_URL / styx.json),
         # либо нет. Real-time проверка daemon живой — на initialize.
-        from styx.config import is_available as _avail
-        return _avail()
+        config = profile_config()
+        return bool(
+            profile_value("STYX_DAEMON_URL")
+            or profile_value("STYX_DATABASE_URL")
+            or config.get("daemon_url")
+            or config.get("database_url")
+        )
 
     # ── lifecycle ───────────────────────────────────────────────────────
 
@@ -72,7 +79,12 @@ class StyxMemoryProvider(MemoryProvider):
                 "StyxMemoryProvider.initialize requires non-empty 'agent_identity' kwarg"
             )
 
-        self._client = StyxCoreClient()
+        self._hermes_home = profile_key(kwargs.get("hermes_home"))
+        config = profile_config(self._hermes_home)
+        self._client = StyxCoreClient(
+            base_url=profile_value("STYX_DAEMON_URL") or config.get("daemon_url"),
+            token=profile_value("STYX_HTTP_TOKEN") or config.get("http_token"),
+        )
         try:
             resp = self._client.initialize_agent(
                 agent_id=agent_identity,
@@ -93,7 +105,10 @@ class StyxMemoryProvider(MemoryProvider):
         self._tool_schemas = resp.get("tools") or []
         # transport / pre_llm_call hook читают session через
         # _agent_session module-global (Q14 в design-doc).
-        _agent_session.set_session(self._agent_id, self._client)
+        _agent_session.set_session(
+            self._agent_id, self._client, session_id=session_id,
+            hermes_home=self._hermes_home,
+        )
         log.info(
             "StyxMemoryProvider initialized agent_id=%s daemon=%s",
             self._agent_id,
@@ -101,16 +116,27 @@ class StyxMemoryProvider(MemoryProvider):
         )
 
     def shutdown(self) -> None:
+        last_binding = _agent_session.clear_session(
+            client=self._client, hermes_home=self._hermes_home,
+        ) if self._client is not None else False
         if self._client is not None and self._agent_id:
             try:
-                self._client.shutdown_agent(self._agent_id)
+                if last_binding:
+                    self._client.shutdown_agent(self._agent_id)
             except Exception as exc:  # noqa: BLE001 — best-effort
                 log.warning("styx-core /agent/shutdown failed: %s", exc)
             self._client.close()
-        _agent_session.clear_session()
         self._client = None
         self._agent_id = None
         self._tool_schemas = []
+
+    def on_session_switch(self, new_session_id: str, **kwargs: Any) -> None:
+        """Follow Hermes resume/reset/compression without borrowing sibling state."""
+        if self._client is not None and self._agent_id and new_session_id:
+            _agent_session.set_session(
+                self._agent_id, self._client, session_id=new_session_id,
+                hermes_home=self._hermes_home,
+            )
 
     # ── system prompt + recall ──────────────────────────────────────────
 

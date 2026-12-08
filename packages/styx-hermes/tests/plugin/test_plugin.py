@@ -127,9 +127,24 @@ def test_styx_memory_shim_mentions_memory_marker() -> None:
 
 
 def test_initialize_configures_transport_agent_id(
-    monkeypatch: pytest.MonkeyPatch, migrated_db: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("STYX_DATABASE_URL", migrated_db)
+    # This is an adapter binding contract. Real HTTP/Postgres writes are
+    # covered by test_real_plugin_discovery; DDL here races daemon workers.
+    class Client:
+        base_url = "http://fake"
+
+        def initialize_agent(self, agent_id, **kwargs):
+            return {"agent_id": agent_id, "tools": []}
+
+        def shutdown_agent(self, agent_id):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("styx_hermes.providers.memory.StyxCoreClient",
+                        lambda **kwargs: Client())
 
     p = StyxMemoryProvider()
     sid = str(uuid.uuid4())

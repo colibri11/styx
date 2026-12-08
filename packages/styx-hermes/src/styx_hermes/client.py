@@ -17,7 +17,6 @@ import hashlib
 import hmac
 import json
 import logging
-import os
 from typing import Any
 
 import requests
@@ -54,14 +53,16 @@ class StyxCoreClient:
         long_timeout_s: float = LONG_TIMEOUT_S,
         affect_timeout_s: float = AFFECT_TIMEOUT_S,
     ) -> None:
+        from styx_hermes._profile import profile_value
+
         self._base_url = (
-            base_url or os.environ.get("STYX_DAEMON_URL", "http://127.0.0.1:8788")
+            base_url or profile_value("STYX_DAEMON_URL", "http://127.0.0.1:8788")
         ).rstrip("/")
-        self._token = token if token is not None else os.environ.get("STYX_HTTP_TOKEN")
+        self._token = token if token is not None else profile_value("STYX_HTTP_TOKEN")
         self._social_token = (
             social_token
             if social_token is not None
-            else os.environ.get("STYX_SOCIAL_TOKEN")
+            else profile_value("STYX_SOCIAL_TOKEN")
         )
         self._timeout = timeout_s
         self._long_timeout = long_timeout_s

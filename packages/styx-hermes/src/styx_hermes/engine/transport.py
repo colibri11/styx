@@ -81,7 +81,7 @@ def _prepare_cache_params(params: dict[str, Any]) -> dict[str, Any]:
     override остаётся точным key и передаётся штатным ``request_overrides``.
     """
     prepared = dict(params)
-    session = _agent_session.get_session()
+    session = _agent_session.get_session(str(params.get("session_id") or ""))
     agent_id = session[0] if session is not None else ""
     if agent_id:
         # Scope участвует в content addressing даже при exact override:
@@ -177,9 +177,9 @@ def _canonicalize_cache_key(
     return effective
 
 
-def _wire_log(api_kwargs: dict[str, Any]) -> None:
+def _wire_log(api_kwargs: dict[str, Any], session_id: str = "") -> None:
     """sha256-digest payload головы (через core helper)."""
-    session = _agent_session.get_session()
+    session = _agent_session.get_session(session_id)
     agent_id = session[0] if session else ""
     _log_prefix_slice_core(agent_id, api_kwargs)
 
@@ -203,7 +203,7 @@ class StyxOpenAITransport(ChatCompletionsTransport):
         )
         _canonicalize_cache_key(api_kwargs, nested=False)
 
-        _wire_log(api_kwargs)
+        _wire_log(api_kwargs, str(params.get("session_id") or ""))
         return api_kwargs
 
 
@@ -233,7 +233,7 @@ class StyxCodexTransport(ResponsesApiTransport):
             merged_headers["x-client-request-id"] = effective_key
             api_kwargs["extra_headers"] = merged_headers
 
-        _wire_log(api_kwargs)
+        _wire_log(api_kwargs, str(params.get("session_id") or ""))
         return api_kwargs
 
 

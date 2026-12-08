@@ -132,20 +132,20 @@ def test_per_call_param_overrides_session() -> None:
 # -- github/xai cache_key opt-out (abi-5) ---------------------------------
 
 
-def test_github_responses_omits_cache_key_with_active_session() -> None:
-    """is_github_responses=True — Styx опускает prompt_cache_key, как Hermes.
+def test_github_responses_omits_cache_key_with_active_session(monkeypatch) -> None:
+    """Hermes 1.0 reads cache opt-out from the installed provider profile."""
+    from providers.base import ProviderProfile
 
-    Hermes-default (agent/transports/codex.py:158) гейтит установку
-    cache_key по ``not is_github_responses and not is_xai_responses``;
-    GitHub Models opt-out из cache-key routing. Styx наследует это.
-    """
+    profile = ProviderProfile(name="github", responses_prompt_cache_key=False)
+    monkeypatch.setattr("providers.profile_for_host", lambda url: profile)
     _set_agent("alpha")
     tr = t.StyxCodexTransport()
     kwargs = tr.build_kwargs(
         "gpt-5.5",
         _msgs(("user", "hi")),
         session_id="hermes-sess-1",
-        is_github_responses=True,
+        base_url="https://models.github.ai/inference",
+        provider="github",
     )
     assert "prompt_cache_key" not in kwargs
 

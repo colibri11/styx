@@ -4,7 +4,7 @@
 #   postgres          — pgvector
 #   styx-daemon       — host-agnostic core, FastAPI HTTP API на 8788
 #   hermes-styx       — Hermes Agent + styx-hermes plugin, ходит в daemon по HTTP
-#   openclaw-gateway  — OpenClaw gateway (:18789), pinned to v2026.8.2;
+#   openclaw-gateway  — OpenClaw gateway (:18789), pinned to v2026.12.5;
 #                       provider-neutral compatibility lane.
 #   openclaw-cli      — sidecar для `openclaw plugins …` без `docker exec`,
 #                       shared network namespace с openclaw-gateway.
@@ -29,7 +29,7 @@
 #       -e STYX_HTTP_TOKEN=test-token-do-not-use-in-prod \
 #       -e HERMES_HOME=/opt/data -e STYX_ALLOW_HERMES_HOME=1 \
 #       hermes-styx /opt/hermes/.venv/bin/pytest /opt/styx-hermes/tests -q
-#       # Hermes v2026.8.31 baseline: 205 passed, 0 failed.
+#       # Hermes v1.0.0 baseline: 205 passed, 0 failed.
 #
 # Интеграционные тесты — TS (styx OpenClaw plugin, появится в волне 26+):
 #   docker compose -f docker/docker-compose.test.yml exec openclaw-cli \
@@ -44,14 +44,14 @@
 # Полная очистка с `-v` — только отдельной явной операцией.
 #
 # Базовый образ hermes-styx по умолчанию — официальный s6-overlay
-# nousresearch/hermes-agent:v2026.8.31 (тянется pull'ом автоматически).
+# nousresearch/hermes-agent:v1.0.0 (тянется pull'ом автоматически).
 # Override через env HERMES_IMAGE ОБЯЗАН быть s6-overlay образом (gateway
 # поднимает s6-супервизор; см. Dockerfile.styx-hermes). Orphan-модель
 # (волна 33): чистый контейнер оставляет Styx обнаружимым (bundled shim),
 # но НЕ подключённым — attach делается отдельной командой
 # `styx-hermes-setup --attach`, не при старте.
 # OpenClaw baseline по умолчанию также детерминирован:
-# ghcr.io/openclaw/openclaw:2026.8.2 — та же версия, что plugin SDK в
+# ghcr.io/openclaw/openclaw:2026.12.5 — та же версия, что plugin SDK в
 # extensions/styx/package-lock.json. OPENCLAW_IMAGE можно override'ить;
 # `ghcr.io/openclaw/openclaw:latest` используется только отдельным
 # latest-compat прогоном и не является canonical baseline этого compose.
@@ -167,7 +167,7 @@ services:
         # Официальный s6-overlay образ (как на проде). Override через env
         # HERMES_IMAGE обязан быть тоже s6-overlay образом (gateway под s6;
         # см. Dockerfile.styx-hermes).
-        HERMES_IMAGE: ${HERMES_IMAGE:-nousresearch/hermes-agent:v2026.8.31}
+        HERMES_IMAGE: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.0}
     image: hermes-agent-styx-test
     container_name: styx-test-hermes
     depends_on:
@@ -227,7 +227,7 @@ services:
   # Headless-init через openclaw-init.sh настраивает gateway + Styx slot,
   # не навязывая внешний provider/model.
   openclaw-gateway:
-    image: ${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.8.2}
+    image: ${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.12.5}
     container_name: styx-test-openclaw
     depends_on:
       postgres:
@@ -291,7 +291,7 @@ services:
   # gateway. Shared network namespace + общий named volume даёт CLI
   # доступ и к gateway HTTP, и к одному openclaw.json/plugin source.
   openclaw-cli:
-    image: ${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.8.2}
+    image: ${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.12.5}
     container_name: styx-test-openclaw-cli
     network_mode: "service:openclaw-gateway"
     depends_on:

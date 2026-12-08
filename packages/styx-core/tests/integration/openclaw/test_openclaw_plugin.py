@@ -104,7 +104,7 @@ def _docker_exec(
 def _inspect_plugin_runtime() -> dict:
     """`openclaw plugins inspect styx --runtime --json` → dict.
 
-    Реальный shape (OpenClaw 2026.8.2):
+    Реальный shape (OpenClaw 2026.12.5):
         {
           "workspaceDir": "...",
           "plugin": {
@@ -179,8 +179,8 @@ def test_plugin_capability_registered() -> None:
     info = _inspect_plugin_runtime()
     plugin = info.get("plugin", {})
     assert plugin.get("id") == "styx", f"plugin id mismatch: {plugin!r}"
-    assert plugin.get("packageVersion") == "0.7.0"
-    assert plugin.get("builtWithOpenClawVersion") == "2026.8.2"
+    assert plugin.get("packageVersion") == "0.8.0"
+    assert plugin.get("builtWithOpenClawVersion") == "2026.12.5"
     assert plugin.get("hookNames") == []
     assert info.get("diagnostics") == []
     assert plugin.get("activated") is True, (
@@ -345,7 +345,7 @@ def test_chat_turn1_commits_cognitive_act(database_url: str) -> None:
             f"  stdout (first 500 chars): {res.stdout[:500]}"
         )
 
-    # Schema (OpenClaw 2026.8.2 с --to/--session-id):
+    # Schema (OpenClaw 2026.12.5 с --to/--session-id):
     #   { meta: {agentMeta: {model, ...}, ...}, payloads: [{text, mediaUrl}] }
     payloads = payload.get("payloads", [])
     assert payloads, (

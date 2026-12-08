@@ -13,6 +13,42 @@
 
 ## 0. Breaking changes при апгрейде
 
+### Hermes 1.0 / OpenClaw 2026.12.5
+
+Используйте `styx-hermes >=1.8.0` вместе с Hermes `v1.0.0`: старый
+адаптер хранит active agent/client в общих переменных процесса и несовместим
+с multiplexing нескольких профилей. Новый адаптер выбирает память,
+snapshot/ancestry state и credentials в пределах текущего profile home.
+Attach остаётся отдельным явным действием для каждого нужного профиля.
+`styx.json` с `daemon_url` читается из home этого профиля; `STYX_HTTP_TOKEN`
+и отдельный `STYX_SOCIAL_TOKEN` задавайте в его secret scope. Нельзя
+рассчитывать на process-global `.env` как credential другого профиля.
+
+Hermes владеет cache TTL/keep-alive и compaction; Styx не подменяет эти
+механизмы. `compression.checkpoint_required: true` по-прежнему требует
+checkpoint API v2, которого Styx не объявляет. Прямые transport registrations
+нуждаются в restart Hermes после обновления или отключения плагина.
+
+OpenClaw plugin `>=0.8.0` требует Gateway/SDK `>=2026.12.5` и Node
+`>=24.16.0 <25 || >=26.1.0`. Обновите host Node до установки npm-пакета;
+официальный Docker image уже содержит подходящий Node. Новые optional
+`activeTurnProjection`/`requestCompaction` не включаются этим обновлением:
+Styx сохраняет проверенный durable `commitTurn` lifecycle и роли хостов.
+Для локального bind-mounted плагина сохраните managed запись командой
+`openclaw plugins install --link --force --accept-capabilities <path>` до
+старта Gateway: bare `plugins.load.paths` не сохраняет provenance и
+capability acceptance. `--link --force` подтверждает выбранный локальный
+источник, не копирует и не перезаписывает его. Нужен свободный диск для
+source capture (не менее 512 MiB) и recovery copies Doctor.
+Новых миграций Styx для этого перехода нет. Перед обновлением хостов
+сохраните их собственные конфигурации и transcript stores; откат host SQLite
+после его миграций требует отдельного плана.
+
+Проверяемые upstream источники:
+[Hermes release](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.0),
+[MemoryProvider contract](https://github.com/NousResearch/hermes-agent/blob/v1.0.0/agent/memory_provider.py),
+[OpenClaw release](https://github.com/openclaw/openclaw/releases/tag/v2026.12.5).
+
 ### Текущий переход: causal continuity и migrations 0009–0014
 
 Core и оба host adapter'а нужно обновлять как один rollout. Миграция
@@ -124,7 +160,7 @@ auth, validation или `5xx`.
 5. Обновить `styx-hermes` и OpenClaw plugin, затем перезапустить host
    процессы. Не оставлять mixed-version fallback постоянным режимом.
 6. Выполнить два последовательных хода с tool result. Для Hermes передавать
-   физический `host_key` уже в preturn; OpenClaw v2026.8.2 сам доставляет
+   физический `host_key` уже в preturn; OpenClaw v2026.12.5 сам доставляет
    accepted advancement key через durable `commitTurn` outbox. Commit должен
    вернуть `reduction_id` и status; второй preturn — явные
    `continuity_freshness` и carrier status. Same-act tool result не должен
@@ -159,7 +195,7 @@ command history или diagnostics. Verified attestation clients автомат�
 counts/status. Не экспортируйте `private_label`, summaries, token hashes,
 evidence refs или identity coordinates в общие metrics/logs.
 
-OpenClaw-плагин требует v2026.8.2: `assemble` сохраняет rich messages и строит
+OpenClaw-плагин требует v2026.12.5: `assemble` сохраняет rich messages и строит
 session-fenced snapshot, а `commitTurn` атомарно и идемпотентно продвигает
 принятый transcript turn. Hooks `agent_end`/`before_prompt_build` для finality
 не используются.
@@ -184,7 +220,7 @@ provenance остаётся `NULL`.
   этом режиме `STYX_SENTIMENT_ENABLED` возвращает peer-only rollback path.
 - `STYX_AFFECTIVE_TRANSITION_TIMEOUT_S` (default `8.0`) ограничивает один
   fail-open model-call. Ошибка observer не роняет durable cognitive act.
-- Для OpenClaw требуется версия не ниже `2026.8.2`; старые hook permissions
+- Для OpenClaw требуется версия не ниже `2026.12.5`; старые hook permissions
   для causal finality больше не нужны.
 
 ### Историческое изменение 1.0.7
@@ -218,7 +254,7 @@ Hermes-профиль) когда-либо выставлялись любые �
 
 | Компонент | Версия | Зачем |
 |---|---|---|
-| Hermes Agent | точный tag `v2026.8.31`, package `0.21.0` | Проверенный canonical cognition host-контракт |
+| Hermes Agent | точный tag `v1.0.0` | Проверенный canonical cognition host-контракт |
 | PostgreSQL | 18+ с расширением `pgvector` | Long-tier memories + working_set persistence |
 | Ollama | актуальная | Embedding (`embeddinggemma:300m-qat-q8_0`) + LLM workers (`qwen3:4b-local`) |
 | Python | 3.11+ | Для `styx-core` daemon (минимальный slim Python) |
@@ -240,17 +276,17 @@ ollama pull qwen3:4b-local
 ### 2.1. Hermes Agent
 
 Для canonical `/cognition/{preturn,commit}` deployment установите точно Hermes
-Agent tag `v2026.8.31` (package `0.21.0`). Docker-путь ниже пинит официальный
-образ `nousresearch/hermes-agent:v2026.8.31`; host-install должен быть закреплён
+Agent tag `v1.0.0`. Docker-путь ниже пинит официальный
+образ `nousresearch/hermes-agent:v1.0.0`; host-install должен быть закреплён
 на том же релизе, а не следовать `main` или непинованному installer channel.
 
 Upstream installer поддерживает pin через `--branch`; до attach Styx проверьте
 его canonical version output:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh \
-  | bash -s -- --branch v2026.8.31
+  | bash -s -- --branch v1.0.0
 hermes --version
-# expected package version in output: 0.21.0
+# Сверьте release tag и image/source revision: см. pins ниже.
 ```
 
 После установки `hermes` доступен в `$PATH`, `~/.hermes/` создан как
@@ -588,8 +624,8 @@ curl -s http://127.0.0.1:8788/openapi.json | jq '.paths | keys'
 curl -fsS http://127.0.0.1:8788/openapi.json | jq -e \
   '.paths["/cognition/preturn"] and .paths["/cognition/commit"]'
 
-# Из Hermes-process (one-shot turn; актуальный проверенный host — v2026.8.31,
-# package 0.21.0; subcommand — chat, не ask)
+# Из Hermes-process (one-shot turn; актуальный проверенный host — v1.0.0,
+# subcommand — chat, не ask)
 hermes chat -q "Привет"  # в логах: "StyxMemoryProvider initialized" + "Styx pre_llm_call hook зарегистрирован"
 ```
 
@@ -682,11 +718,11 @@ docker compose -f docker/docker-compose.test.yml --env-file .env up -d --build
 для Hermes и воспроизводимые host pins. Canonical defaults:
 
 ```dotenv
-HERMES_IMAGE=nousresearch/hermes-agent:v2026.8.31
-OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.8.2
+HERMES_IMAGE=nousresearch/hermes-agent:v1.0.0
+OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.12.5
 ```
 
-OpenClaw `2026.8.2` совпадает с plugin SDK в `extensions/styx/package-lock.json`.
+OpenClaw `2026.12.5` совпадает с plugin SDK в `extensions/styx/package-lock.json`.
 Override `OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:latest` разрешён только как
 отдельный latest-compat lane: его результат документируется отдельно и не
 заменяет canonical pin. Аналогично, override `HERMES_IMAGE` не считается
@@ -710,17 +746,15 @@ gateway run`. Поэтому:
   при старте контейнера ретайрен (cont-init `30-styx-bootstrap` удалён,
   `docker/styx-bootstrap.sh` ретайрен). Привязка профиля — явный
   идемпотентный шаг `styx-hermes-setup --attach` (см. § 4.7).
-- **`STYX_DATABASE_URL` обязателен в env hermes-контейнера** (или `styx.json`
-  с `database_url`): Hermes выбирает memory-провайдер по
-  `StyxMemoryProvider.is_available()`, который гейтит по
-  `STYX_DATABASE_URL`/`DATABASE_URL`, а **НЕ** по `STYX_DAEMON_URL`. Без него
-  провайдер не выберется **даже после attach** (хотя обёртка ходит в daemon
-  только по HTTP).
-- **`HERMES_IMAGE` — exact `nousresearch/hermes-agent:v2026.8.31`** для
+- **Конфигурация доступности per-profile:** достаточно `STYX_DAEMON_URL`
+  в secret/environment scope профиля или `daemon_url` в его `styx.json`.
+  Legacy `STYX_DATABASE_URL`/`database_url` также остаётся маркером настройки;
+  сам адаптер работает по HTTP и не требует DSN базы в каждом профиле.
+- **`HERMES_IMAGE` — exact `nousresearch/hermes-agent:v1.0.0`** для
   canonical contract; override обязан оставаться s6-overlay образом и является
   отдельным compat lane (нужно для маршрутизации gateway-CMD через
   `main-wrapper.sh`).
 - **Production Compose обязан задать `command: ["gateway","run"]`**:
-  официальный образ v2026.8.31 не задаёт Docker CMD. В test-стеке команда —
+  официальный образ v1.0.0 не задаёт Docker CMD. В test-стеке команда —
   `["sleep","infinity"]` (контейнер живёт для
   `docker compose exec ... pytest` / `docker exec ... styx-hermes-setup`).

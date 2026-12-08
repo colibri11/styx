@@ -420,10 +420,10 @@ curl http://127.0.0.1:8788/healthz
 
 - **Hermes Agent** — `styx-hermes-setup --hermes-home ~/.hermes`;
   general plugin подхватывается через entry-point `hermes_agent.plugins`.
-  Текущий проверенный host — Hermes Agent `v2026.8.31`.
+  Текущий проверенный host — Hermes Agent `v1.0.0`.
 - **OpenClaw** — `extensions/styx/` подключается через
-  `openclaw plugins install --link`; поддерживается OpenClaw `>=2026.8.2`,
-  сборка и runtime-контракт проверены на `v2026.8.2`.
+  `openclaw plugins install --link`; поддерживается OpenClaw `>=2026.12.5`,
+  сборка и runtime-контракт проверены на `v2026.12.5`.
 
 Полный production runbook — [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
@@ -468,7 +468,11 @@ Anthropic / OpenAI / z.ai / Codex).
 ## Статус
 
 Актуальный опубликованный релиз репозитория —
-[`v1.0.16`](https://github.com/colibri11/styx/releases/tag/v1.0.16).
-В нём: `styx-core 1.7.0`, `styx-hermes 1.7.0` и OpenClaw plugin `0.7.0`.
+[`v1.0.17`](https://github.com/colibri11/styx/releases/tag/v1.0.17).
+В нём: `styx-core 1.7.1`, `styx-hermes 1.7.0` и OpenClaw plugin `0.7.0`.
 Пакеты сохраняют независимую нумерацию; история и состав checkpoint'ов — в
 [`CHANGELOG.md`](CHANGELOG.md).
+
+Рабочая версия готовит `styx-hermes 1.8.0` и OpenClaw plugin `0.8.0`
+для Hermes `v1.0.0` и OpenClaw `2026.12.5`. Требования OpenClaw к Node:
+`>=24.16.0 <25 || >=26.1.0`. Подробности перехода — в runbook.

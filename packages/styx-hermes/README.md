@@ -1,13 +1,19 @@
 # styx-hermes
 
-Текущая версия пакета: **1.7.0** (репозиторный релиз
-[`v1.0.16`](https://github.com/colibri11/styx/releases/tag/v1.0.16)).
-Адаптер проверен с Hermes Agent **v2026.8.31**; при смене host-версии нужен
+Подготовленная версия пакета: **1.8.0**, совместно с `styx-core 1.7.1`.
+Изменения ещё не опубликованы отдельным релизом.
+Адаптер проверен с Hermes Agent **v1.0.0**; при смене host-версии нужен
 повторный drift-check.
 
 Тонкая Hermes-обёртка для styx-core. Регистрирует слоты Hermes
-(`MemoryProvider`, два `Transport`, `pre_llm_call` и `post_llm_call` hooks)
+(`MemoryProvider`, три `Transport`, `pre_llm_call` и `post_llm_call` hooks)
 и проксирует все вызовы по HTTP в `styx-core` daemon.
+
+Hermes 1.0 обслуживает несколько профилей в одном процессе. Привязки
+клиентов и bounded cognition coordination изолированы по текущему Hermes
+profile home, а session/turn keys — внутри этого профиля. Credentials
+читаются из secret scope Hermes при создании клиента. Остановка одной
+сессии сохраняет другие привязки; orphan-профиль не наследует чужую память.
 
 `pre_llm_call` получает единый fenced envelope через `/cognition/preturn`,
 передаёт физический `host_key` когда Hermes его предоставляет и сохраняет

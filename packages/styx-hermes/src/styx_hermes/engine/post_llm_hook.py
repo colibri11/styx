@@ -267,7 +267,7 @@ def _is_not_found(exc: Exception) -> bool:
 
 def on_post_llm_call(**hermes_kwargs: Any) -> None:
     """Commit one finalized Hermes turn to ``POST /cognition/commit``."""
-    session = _agent_session.get_session()
+    session = _agent_session.get_session(str(hermes_kwargs.get("session_id") or ""))
     if session is None:
         return None
     agent_id, client = session

@@ -10,9 +10,9 @@
 #   Pi legacy ContextEngine.
 # - plugins.entries.styx.{enabled,config.*}: daemonUrl, httpToken,
 #   agentMapping="auto", ownsCompaction=true. Plugin регистрируется
-#   автоматически через bind-mount `/home/node/.openclaw/plugins/styx`
-#   (manifest activation.onStartup=true) — `plugins install --link`
-#   не требуется, OpenClaw сканирует $CONFIG_DIR/plugins/* при старте.
+#   через явный load path и managed link record для bind-mount
+#   `/home/node/.openclaw/plugins/styx`. Bare load path не сохраняет provenance
+#   и capability acceptance в OpenClaw 2026.12.5.
 #
 # Headless-сетап описан в https://docs.openclaw.ai/install/docker
 # секция "Manual flow". Phase E reference: docker/config/openclaw-styx-test.json5.
@@ -40,6 +40,7 @@ unset_if_present plugins.entries.zai
 unset_if_present agents.defaults.model.primary
 unset_if_present plugins.entries.styx.hooks
 node /app/dist/index.js config set --batch-json "[
+  {\"path\":\"plugins.load.paths\",\"value\":[\"${CONFIG_DIR}/plugins/styx\"]},
   {\"path\":\"gateway.mode\",\"value\":\"local\"},
   {\"path\":\"gateway.bind\",\"value\":\"lan\"},
   {\"path\":\"gateway.controlUi.allowedOrigins\",\"value\":[\"http://localhost:18789\",\"http://127.0.0.1:18789\"]},
@@ -53,12 +54,16 @@ node /app/dist/index.js config set --batch-json "[
   {\"path\":\"plugins.entries.styx.config.ownsCompaction\",\"value\":true}
 ]"
 
+# Record this repository-owned local source before accepting capabilities.
+# With --link, --force confirms the source; it never copies/overwrites it.
+node /app/dist/index.js plugins install --link --force --accept-capabilities "$CONFIG_DIR/plugins/styx"
+
 # Context-engine capability requires explicit consent in current OpenClaw.
 node /app/dist/index.js plugins enable styx --accept-capabilities
 
-# v2026.8.2 migrates legacy workspace/session setup markers through doctor.
+# Run current OpenClaw state migrations once for this pinned host version.
 # Record completion in the persistent test state so ordinary restarts stay fast.
-MIGRATION_MARKER="$CONFIG_DIR/.styx-openclaw-2026.8.2-migrated"
+MIGRATION_MARKER="$CONFIG_DIR/.styx-openclaw-2026.12.5-migrated"
 if [ ! -f "$MIGRATION_MARKER" ]; then
   node /app/dist/index.js doctor --fix --non-interactive --yes
   touch "$MIGRATION_MARKER"

@@ -7,6 +7,32 @@
 пакет где это неоднозначно (`[1.0.2]`/`[1.0.3]` ниже — релизы `styx-hermes`,
 `styx-core` тогда оставался на 1.0.1).
 
+## [Unreleased] — Hermes 1.0 / OpenClaw 2026.12.5
+
+Подготовлены `styx-hermes 1.8.0` и OpenClaw plugin `0.8.0`;
+`styx-core` остаётся `1.7.1`. Новых миграций БД нет.
+
+### Совместимость
+
+- Canonical host pins обновлены с Hermes `v2026.8.31` до `v1.0.0`
+  и с OpenClaw `2026.8.2` до `2026.12.5`; npm SDK закреплён точно.
+- Hermes adapter изолирует активные клиенты, snapshots, ancestry и
+  дедупликацию по текущему профилю. Несколько сессий одного профиля могут
+  сосуществовать; shutdown одной сохраняет остальные привязки.
+- Credentials читаются через secret scope Hermes; orphan-профиль и
+  unscoped multiplexed call не получают память или credentials другого
+  профиля. `styx.json` читается из текущего profile home.
+- Dockerfile получает закреплённый uv из package manager Hermes 1.0.
+- OpenClaw bootstrap сохраняет explicit load path и managed link install
+  record: provenance и capability acceptance переживают повторный старт.
+- OpenClaw plugin требует Node `>=24.16.0 <25 || >=26.1.0` и SDK/Gateway
+  `>=2026.12.5`. Durable `commitTurn` и прежняя роль context engine сохранены.
+- Styx в Hermes остаётся memory provider; cache lifecycle и compaction
+  управляются Hermes. После замены/отключения transport plugin нужен restart.
+
+Upstream changes: [Hermes 1.0.0](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.0),
+[OpenClaw 2026.12.5](https://github.com/openclaw/openclaw/releases/tag/v2026.12.5).
+
 ## [styx-core 1.7.1] — 2026-09-03
 
 Подготовлено, но не опубликовано: строгий structured-output контракт для

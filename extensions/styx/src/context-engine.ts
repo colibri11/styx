@@ -4,7 +4,7 @@
 // ## Соответствие OpenClaw context-engine SDK
 //
 // Lifecycle params типизированы по фактическому контракту OpenClaw
-// 2026.8.2 (`src/context-engine/types.ts`):
+// 2026.12.5 (`src/context-engine/types.ts`):
 //
 //   bootstrap({sessionId, sessionKey?, sessionFile})
 //   ingest({sessionId, sessionKey?, message, isHeartbeat?})
@@ -34,7 +34,7 @@
 // Без подтверждённого agent scope нельзя безопасно выбрать изолированную
 // память; это техническая граница tenancy, не утверждение о личности.
 //
-// OpenClaw 2026.8.2 принимает durable turn через ContextEngine.commitTurn.
+// OpenClaw 2026.12.5 принимает durable turn через ContextEngine.commitTurn.
 // assemble создаёт session-fenced cognitive snapshot; commitTurn атомарно
 // связывает его с принятым logical turn и допускает restart-safe retries.
 
@@ -77,7 +77,7 @@ const OPENCLAW_EXECUTION_PROVENANCE = {
   model_revision: null,
   endpoint_id: "openclaw-default",
   adapter: "styx-openclaw",
-  adapter_version: "0.7.0",
+  adapter_version: "0.8.0",
   protocol: "unknown" as const,
   sampling_hash: null,
   toolset_hash: null,
@@ -268,7 +268,7 @@ export function createStyxContextEngine(params: StyxContextEngineParams) {
     info: {
       id: "styx",
       name: "Styx",
-      version: "0.7.0",
+      version: "0.8.0",
       ownsCompaction,
       acceptedHostParams: ["sessionTarget", "runtimeSettings", "runtimeContext"],
       transcriptSemantics: {

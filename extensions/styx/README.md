@@ -1,13 +1,13 @@
 # styx — OpenClaw plugin (TypeScript)
 
-Текущая версия плагина: **0.7.0** (репозиторный релиз
-[`v1.0.16`](https://github.com/colibri11/styx/releases/tag/v1.0.16)).
+Подготовленная версия плагина: **0.8.0**, ещё не опубликована.
+Требуется Node **>=24.16.0 <25 или >=26.1.0**; Node 22 и 25 не поддерживаются.
 
 OpenClaw plugin под `~/.openclaw/plugins/styx/`. Подключает Styx-core
 (FastAPI HTTP API daemon) к OpenClaw gateway: tools (`api.registerTool`) и
 durable context engine (`api.registerContextEngine`).
 
-Требуется **OpenClaw >= 2026.8.2**. Плагин собирается и проверяется с точно
+Требуется **OpenClaw >= 2026.12.5**. Плагин собирается и проверяется с точно
 этой версией из lock-файла. Он объявляет current-turn fence и atomic
 idempotent advancement, поэтому OpenClaw не деградирует persistent turn к
 legacy context engine.
@@ -56,7 +56,8 @@ social surface остаётся deny-by-default.
 - `openclaw-cli`     — для `openclaw plugins install/inspect/...`
 
 После `npm run build` изменения в `extensions/styx/dist/...` сразу видны
-обоим контейнерам без rebuild Docker image.
+обоим контейнерам без rebuild Docker image. Для активации нового captured
+runtime перезапустите Gateway после завершения активных turn.
 
 ## Структура
 
@@ -113,3 +114,8 @@ docker compose -f docker/docker-compose.test.yml exec openclaw-cli \
 docker compose -f docker/docker-compose.test.yml exec openclaw-cli \
   node -e "fetch('http://styx-daemon:8788/healthz').then(r=>r.json()).then(console.log)"
 ```
+
+При разработке через bind mount зарегистрируйте путь командой
+`openclaw plugins install --link --force --accept-capabilities <path>`
+до старта Gateway. Она сохраняет managed install record; bare load path
+не сохраняет provenance и capability acceptance в новом OpenClaw.

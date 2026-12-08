@@ -34,9 +34,9 @@
 # Build:
 #   docker compose -f docker/docker-compose.test.yml build hermes-styx
 #   (HERMES_IMAGE передаётся из compose; для прода —
-#    --build-arg HERMES_IMAGE=nousresearch/hermes-agent:v2026.8.31)
+#    --build-arg HERMES_IMAGE=nousresearch/hermes-agent:v1.0.0)
 
-ARG HERMES_IMAGE=nousresearch/hermes-agent:v2026.8.31
+ARG HERMES_IMAGE=nousresearch/hermes-agent:v1.0.0
 FROM ${HERMES_IMAGE}
 
 USER root
@@ -48,16 +48,17 @@ COPY --chown=hermes:hermes packages/styx-hermes /opt/styx-hermes/
 
 # Установка в Hermes venv:
 # - Hermes использует uv (не pip) — venv не имеет /opt/hermes/.venv/bin/pip.
-#   Используем `/usr/local/bin/uv pip install` чтобы ставить в нужный venv
-#   через VIRTUAL_ENV.
+#   Hermes 1.0 хранит uv в своём package manager store, без бинаря на PATH.
+#   Разрешаем закреплённый binary через pm, без второго installer/toolchain.
 # - --no-deps: Hermes уже привнёс openai/anthropic/yaml/etc через свой
 #   `uv pip install -e ".[all]"`; deps Styx указаны явно ниже.
 # - psycopg/fastapi/uvicorn/pydantic/pydantic-settings/httpx/requests —
 #   deps styx-core + styx-hermes, которых нет в Hermes base.
 ENV VIRTUAL_ENV=/opt/hermes/.venv
-RUN /usr/local/bin/uv pip install --no-deps -e /opt/styx-core && \
-    /usr/local/bin/uv pip install --no-deps -e /opt/styx-hermes && \
-    /usr/local/bin/uv pip install --no-cache \
+RUN STYX_UV="$(/opt/hermes/pm-runtime/bin/python -c 'from pm import uv_launcher; path = uv_launcher("uv"); assert path is not None; print(path)')" && \
+    "$STYX_UV" pip install --no-deps -e /opt/styx-core && \
+    "$STYX_UV" pip install --no-deps -e /opt/styx-hermes && \
+    "$STYX_UV" pip install --no-cache \
         "psycopg[binary]>=3.2" \
         "psycopg-pool>=3.2" \
         "fastapi>=0.115" \
