@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import uuid
+from types import SimpleNamespace
+
 import pytest
 
 from styx_hermes import _agent_session
+from styx_hermes.client import StyxCoreClient
 from styx_hermes.engine import post_llm_hook, pre_llm_hook
 
 
@@ -120,6 +125,107 @@ def test_pre_llm_hook_is_fail_open() -> None:
     client = _CaptureClient(error=RuntimeError("down"))
     _agent_session.set_session("agent-a", client)
     assert pre_llm_hook.on_pre_llm_call(user_message="q") is None
+
+
+@pytest.mark.parametrize("limit", [10_000, 16_000])
+def test_hermes_request_carries_the_complete_rendered_envelope(
+    limit, monkeypatch, tmp_path,
+) -> None:
+    from agent.turn_context import _collect_pre_llm_call_context, build_api_messages
+    from hermes_cli import config, lifecycle
+    from styx.storage.cognition import build_system_prompt_addition
+
+    spill_config = {"directory": str(tmp_path)}
+    if limit != 10_000:
+        spill_config["max_chars"] = limit
+    monkeypatch.setattr(config, "load_config", lambda: {
+        "hooks": {"output_spill": spill_config}
+    })
+    monkeypatch.setattr(lifecycle, "invoke_hook", lambda name, **kwargs: [
+        pre_llm_hook.on_pre_llm_call(**kwargs)
+    ])
+    carrier = "решение|" + "я" * 5_980 + "|сохранить"
+    will = {
+        "formed": True,
+        "projection_status": "ready",
+        "projection_available": True,
+        "carrier_text": carrier,
+        "root_count": 2,
+    }
+    observations = [
+        {"observation_id": str(uuid.uuid4()), "content": f"итог {index}: " + "с" * 220}
+        for index in range(4)
+    ]
+    traces = [
+        {
+            "memory_id": str(uuid.uuid4()),
+            "role": "constraint",
+            "kind": "decision",
+            "content": f'{index}: "факт"\n' + "ц" * 580,
+        }
+        for index in range(8)
+    ]
+    rendered = []
+
+    class CoreClient(StyxCoreClient):
+        def _post(self, path, payload, **kwargs):
+            assert path == "/cognition/preturn"
+            assert payload["prompt_max_chars"] == (limit if limit < 16_000 else None)
+            rendered.append(build_system_prompt_addition(
+                will=will, pending=observations, traces=traces, cognitive_posture={},
+                prompt_max_chars=payload["prompt_max_chars"],
+            ))
+            return {"snapshot_token": "snapshot", "system_prompt_addition": rendered[0]}
+
+    _agent_session.set_session("agent-a", CoreClient(token=""))
+    agent = SimpleNamespace(
+        session_id="session-1", model="test-model", _current_turn_timestamp=0,
+        _copy_reasoning_content_for_api=lambda *_: None,
+        _should_sanitize_tool_calls=lambda: False, ephemeral_system_prompt="",
+    )
+    messages = [{"role": "user", "content": "Продолжим"}]
+    context = _collect_pre_llm_call_context(
+        agent, effective_task_id="task", turn_id="turn-1",
+        original_user_message="Продолжим", messages=messages, conversation_history=[],
+    )
+    wire, _ = build_api_messages(
+        agent, messages, current_turn_user_idx=0, ext_prefetch_cache="",
+        plugin_user_context=context, moa_config=None, active_system_prompt="",
+    )
+
+    assert len(rendered) == 1
+    assert len(rendered[0]) <= limit
+    assert wire == [{"role": "user", "content": "Продолжим\n\n" + rendered[0]}]
+    assert not list(tmp_path.rglob("*.txt"))
+    body = json.loads(rendered[0].splitlines()[1])
+    assert body["technical_projection"]["carrier_text"] == carrier
+    assert [item["observation_id"] for item in body["observations"]] == [
+        item["observation_id"] for item in observations
+    ]
+    delivered_ids = [item["memory_id"] for item in body["reconstructed_subjective_traces"]]
+    assert delivered_ids == [item["memory_id"] for item in traces[:len(delivered_ids)]]
+    if limit == 10_000:
+        assert 0 < len(delivered_ids) < len(traces)
+    else:
+        assert len(delivered_ids) == len(traces)
+    assert _agent_session.declare_act("session-1", "hermes:session-1:turn-1")[1] == "snapshot"
+
+
+def test_oversized_response_from_old_core_does_not_ack_snapshot(monkeypatch, caplog) -> None:
+    class OldCore(_CaptureClient):
+        def cognition_preturn(self, agent_id, **kwargs):
+            return {"snapshot_token": "unseen", "system_prompt_addition": "x" * 10_001}
+
+    monkeypatch.setattr(pre_llm_hook, "_hermes_prompt_limit", lambda: 10_000)
+    _agent_session.set_session("agent-a", OldCore())
+
+    result = pre_llm_hook.on_pre_llm_call(
+        session_id="session-1", turn_id="turn-1", user_message="q",
+    )
+
+    assert result is None
+    assert "hooks.output_spill.max_chars" in caplog.text
+    assert _agent_session.declare_act("session-1", "hermes:session-1:turn-1") == (None, None)
 
 
 def test_pre_llm_hook_without_session_is_noop() -> None:

@@ -31,6 +31,7 @@ log = logging.getLogger(__name__)
 
 _MAX_CURRENT_EVENT_FIELDS = 6
 _MAX_CURRENT_EVENT_TEXT = 64
+_STYX_PROMPT_MAX_CHARS = 16_000
 
 
 def _bounded_preturn_messages(raw: Any) -> list[dict[str, str]]:
@@ -84,6 +85,16 @@ def _is_not_found(exc: Exception) -> bool:
     return getattr(response, "status_code", None) == 404
 
 
+def _hermes_prompt_limit() -> int | None:
+    """Resolve the spill limit in the active Hermes profile, as the host does."""
+    try:
+        from agent.hook_output_spill import get_spill_config
+    except ImportError:
+        return None  # Hosts without hook output spill.
+    config = get_spill_config()
+    return config["max_chars"] if config["enabled"] else None
+
+
 def on_pre_llm_call(**hermes_kwargs: Any) -> dict[str, str] | None:
     """Hermes pre_llm_call hook — sync HTTP вызов в core daemon."""
     session = _agent_session.get_session(str(hermes_kwargs.get("session_id") or ""))
@@ -115,6 +126,11 @@ def on_pre_llm_call(**hermes_kwargs: Any) -> dict[str, str] | None:
     )
     if not messages and user_text:
         messages = [{"role": "user", "content": user_text}]
+    host_limit = _hermes_prompt_limit()
+    prompt_max_chars = (
+        host_limit if host_limit is not None and host_limit < _STYX_PROMPT_MAX_CHARS
+        else None
+    )
 
     try:
         resp = client.cognition_preturn(
@@ -126,6 +142,7 @@ def on_pre_llm_call(**hermes_kwargs: Any) -> dict[str, str] | None:
             session_id=session_id,
             messages=messages,
             query=user_text or None,
+            prompt_max_chars=prompt_max_chars,
             model=_bounded_identifier(hermes_kwargs.get("model"), 512) or None,
             platform=_bounded_identifier(hermes_kwargs.get("platform"), 64) or None,
             planned_execution_provenance=execution_provenance(hermes_kwargs),
@@ -154,6 +171,19 @@ def on_pre_llm_call(**hermes_kwargs: Any) -> dict[str, str] | None:
             log.warning("styx-core preturn fallback failed: %s", legacy_exc)
             return None
 
+    context = resp.get("system_prompt_addition") or resp.get("context")
+    if not isinstance(context, str) or not context:
+        return None
+    if host_limit is not None and len(context) > host_limit:
+        # An older core can ignore the new request field. Do not spill its
+        # envelope or acknowledge observations that were never delivered.
+        log.warning(
+            "Styx context needs %d characters but Hermes permits %d; "
+            "update styx-core or increase hooks.output_spill.max_chars",
+            len(context), host_limit,
+        )
+        return None
+
     snapshot = resp.get("snapshot_token")
     if isinstance(snapshot, str) and snapshot:
         _agent_session.remember_preturn_snapshot(
@@ -161,7 +191,4 @@ def on_pre_llm_call(**hermes_kwargs: Any) -> dict[str, str] | None:
             snapshot,
             act_key=host_key,
         )
-    context = resp.get("system_prompt_addition") or resp.get("context")
-    if not context:
-        return None
     return {"context": context}

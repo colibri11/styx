@@ -468,8 +468,8 @@ Anthropic / OpenAI / z.ai / Codex).
 ## Статус
 
 Актуальный опубликованный релиз репозитория —
-[`v1.0.18`](https://github.com/colibri11/styx/releases/tag/v1.0.18).
-В нём: `styx-core 1.7.1`, `styx-hermes 1.8.0` и OpenClaw plugin `0.8.0`.
+[`v1.0.19`](https://github.com/colibri11/styx/releases/tag/v1.0.19).
+В него входят `styx-core 1.7.2`, `styx-hermes 1.8.1` и OpenClaw plugin `0.8.0`.
 Пакеты сохраняют независимую нумерацию; история и состав checkpoint'ов — в
 [`CHANGELOG.md`](CHANGELOG.md).
 

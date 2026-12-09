@@ -20,7 +20,11 @@ from styx.http.models import (
     CognitionReadySignalRequest,
     CognitionReadySignalResponse,
 )
-from styx.storage.cognition import CognitiveCommitConflict, SnapshotReplayConflict
+from styx.storage.cognition import (
+    CognitiveCommitConflict,
+    CognitionPromptBudgetExceeded,
+    SnapshotReplayConflict,
+)
 from styx.storage.observations import ObservationBackpressure, ObservationConflict
 from styx.storage.ready_events import ReadyEventBackpressure, ReadyEventConflict
 
@@ -67,6 +71,8 @@ def preturn(req: CognitionPreturnRequest) -> CognitionPreturnResponse:
         result = session.core.cognition_preturn(**payload)
     except SnapshotReplayConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CognitionPromptBudgetExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return CognitionPreturnResponse.model_validate(result)
 
 

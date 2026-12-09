@@ -530,6 +530,16 @@ block; его порядок фиксирован: `technical_projection` →
 `token_budget` (256..1 000 000), core сохраняет system frame и новейшие
 целые сообщения, помещающиеся в детерминированную оценку бюджета. Если
 `query` пуст, используется последняя непустая user-replica.
+`prompt_max_chars` (1..16 000, необязательный) ограничивает размер
+`system_prompt_addition` после JSON-сериализации. По умолчанию предел
+16 000. Переданный лимит входит в идентичность запроса для replay.
+Ядро включает в запрос наиболее релевантные следы, помещающиеся вместе
+с целым carrier, posture и выданными наблюдениями. Поле
+`reconstruction.traces` содержит кандидатов, а `system_prompt_addition` —
+фрагменты, выбранные для передачи модели. Если даже минимальный блок
+с выданными наблюдениями превышает предел, ядро возвращает `422` и
+откатывает выдачу snapshot и аренду наблюдений.
+
 `extra` — bounded JSON object (до 16 top-level keys; те же depth/node/byte
 guards, что journal metadata). Legacy string values поддерживаются;
 `current_event` может быть object или JSON-object string. В posture учитываются

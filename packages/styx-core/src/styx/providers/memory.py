@@ -3464,6 +3464,7 @@ class StyxMemoryCore:
         query: str | None = None,
         session_id: str | None = None,
         token_budget: int | None = None,
+        prompt_max_chars: int | None = None,
         model: str | None = None,
         platform: str | None = None,
         planned_execution_provenance: dict[str, Any] | None = None,
@@ -3538,6 +3539,10 @@ class StyxMemoryCore:
                     "parent_host_key": parent_host_key,
                     "session_id": session_id,
                     "token_budget": token_budget,
+                    **(
+                        {"prompt_max_chars": prompt_max_chars}
+                        if prompt_max_chars is not None else {}
+                    ),
                     "model": model,
                     "platform": platform,
                     "planned_execution_provenance": planned_provenance,
@@ -3732,6 +3737,7 @@ class StyxMemoryCore:
                     pending=observations,
                     traces=traces,
                     continuity_freshness=freshness,
+                    prompt_max_chars=prompt_max_chars,
                 )
                 public_will = {
                     key: value for key, value in will.items() if key != "embedding"

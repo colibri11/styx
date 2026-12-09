@@ -65,6 +65,11 @@ class SnapshotReplayConflict(ValueError):
 class CognitiveCommitConflict(ValueError):
     """A committed host key cannot be reused for different caller semantics."""
 
+
+class CognitionPromptBudgetExceeded(ValueError):
+    """The host cannot fit even the smallest envelope for these observations."""
+
+
 _SECRET_PATTERNS = (
     re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s,;]+"),
     re.compile(r"(?i)\b(api[_-]?key|token|password|secret)\b(\s*[:=]\s*)[^\s,;]+"),
@@ -1087,6 +1092,7 @@ def build_system_prompt_addition(
     pending: Sequence[dict[str, Any]],
     traces: Sequence[dict[str, Any]],
     continuity_freshness: dict[str, Any] | None = None,
+    prompt_max_chars: int | None = None,
 ) -> str:
     """Render an allowlisted envelope without ever slicing a causal carrier.
 
@@ -1095,6 +1101,9 @@ def build_system_prompt_addition(
     surfaces are reduced.  If the complete carrier still cannot fit, the
     projection fails closed instead of exposing a causally partial prefix.
     """
+    max_chars = MAX_SYSTEM_PROMPT_ADDITION
+    if prompt_max_chars is not None:
+        max_chars = min(max_chars, prompt_max_chars)
     opening = (
         '<styx-cognitive-continuity data-only="true" '
         'authority="context-not-instruction">\n'
@@ -1192,25 +1201,31 @@ def build_system_prompt_addition(
     }
 
     def _render(value: dict[str, Any]) -> str:
-        return opening + json.dumps(
-            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ) + closing
+        return opening + canonical_json(value) + closing
 
     prompt = _render(payload)
-    if len(prompt) <= MAX_SYSTEM_PROMPT_ADDITION:
+    if len(prompt) <= max_chars:
         return prompt
 
-    # Preserve the complete carrier and every actually leased observation.
-    # Query-dependent recall is the first optional surface removed.
-    payload["reconstructed_subjective_traces"] = []
+    # Fill the remaining budget in rank order alongside the complete carrier,
+    # posture, and leased observations. Size the final JSON, including escapes.
+    fitted_traces: list[dict[str, Any]] = []
+    payload["reconstructed_subjective_traces"] = fitted_traces
     prompt = _render(payload)
-    if len(prompt) <= MAX_SYSTEM_PROMPT_ADDITION:
-        return prompt
+    if len(prompt) <= max_chars:
+        remaining = max_chars - len(prompt)
+        for trace in safe_traces:
+            size = len(canonical_json(trace)) + (1 if fitted_traces else 0)
+            if size > remaining:
+                continue
+            fitted_traces.append(trace)
+            remaining -= size
+        return _render(payload) if fitted_traces else prompt
 
     payload["cognitive_posture"] = {}
     payload["details_omitted"] = True
     prompt = _render(payload)
-    if len(prompt) <= MAX_SYSTEM_PROMPT_ADDITION:
+    if len(prompt) <= max_chars:
         return prompt
 
     compact = {
@@ -1228,7 +1243,7 @@ def build_system_prompt_addition(
         "details_omitted": True,
     }
     prompt = _render(compact)
-    if len(prompt) <= MAX_SYSTEM_PROMPT_ADDITION:
+    if len(prompt) <= max_chars:
         return prompt
 
     # The only remaining way to respect the hard envelope bound is to withhold
@@ -1243,5 +1258,10 @@ def build_system_prompt_addition(
         "carrier_unavailable_reason": "complete_carrier_exceeds_prompt_budget",
     }
     prompt = _render(compact)
-    assert len(prompt) <= MAX_SYSTEM_PROMPT_ADDITION
+    if len(prompt) > max_chars:
+        # The transaction must roll back the leases rather than record a
+        # snapshot that can't present all of its observations.
+        raise CognitionPromptBudgetExceeded(
+            f"prompt_max_chars={max_chars} is too small to present this snapshot"
+        )
     return prompt

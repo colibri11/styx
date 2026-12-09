@@ -830,14 +830,27 @@ def test_durable_observation_http_flow_is_exact_bounded_and_post_act(
     })
     assert source_act.status_code == 200, source_act.text
 
-    preturn = client.post("/cognition/preturn", json={
+    preturn_request = {
         "agent_id": agent,
         "host_key": "consumer-act",
         "messages": [],
+        "prompt_max_chars": 10_000,
+    }
+    too_small = client.post("/cognition/preturn", json={
+        **preturn_request, "prompt_max_chars": 200,
     })
+    assert too_small.status_code == 422
+    assert "prompt_max_chars=200" in too_small.json()["detail"]
+
+    preturn = client.post("/cognition/preturn", json=preturn_request)
     assert preturn.status_code == 200, preturn.text
     body = preturn.json()
     assert len(body["observations"]) == 4
+    assert len(body["system_prompt_addition"]) <= preturn_request["prompt_max_chars"]
+    assert client.post("/cognition/preturn", json=preturn_request).json() == body
+    assert client.post("/cognition/preturn", json={
+        **preturn_request, "prompt_max_chars": 9_000,
+    }).status_code == 409
     assert body["observations"][0]["observation_id"] == first.json()["observation_id"]
     assert body["observations"][0]["correlation_status"] == "resolved"
     assert len(body["pending_consequences"]) == 4
