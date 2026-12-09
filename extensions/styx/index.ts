@@ -15,6 +15,7 @@ import type { OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry
 import { resolveAgentId } from "./src/agent-mapping.js";
 import { createStyxClient, type StyxLogger } from "./src/client.js";
 import { createStyxContextEngine } from "./src/context-engine.js";
+import { registerHostModelService } from "./src/host-model.js";
 import {
   createAnalyticsTool,
   createConfirmUsageTool,
@@ -40,6 +41,8 @@ type PluginConfig = {
   daemonUrl?: string;
   httpToken?: string;
   socialToken?: string;
+  hostModelTokens?: Record<string, string>;
+  hostModelExecution?: "direct" | "isolated";
   agentMapping?: Record<string, string>;
   requestTimeoutMs?: number;
   logging?: boolean;
@@ -93,6 +96,14 @@ export default definePluginEntry({
         mapping: cfg.agentMapping,
         client,
       });
+
+    if (cfg.hostModelTokens && Object.keys(cfg.hostModelTokens).length > 0) {
+      registerHostModelService({
+        api, daemonUrl: cfg.daemonUrl ?? "http://127.0.0.1:8788",
+        tokens: cfg.hostModelTokens, execution: cfg.hostModelExecution,
+        resolveAgentId: resolve, logger,
+      });
+    }
 
     registerCE("styx", (ctx) =>
       createStyxContextEngine({

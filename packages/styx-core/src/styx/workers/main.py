@@ -22,17 +22,19 @@ from __future__ import annotations
 import logging
 import signal
 import sys
-import urllib.error
-import urllib.request
 
 import psycopg
 
 from styx import __version__ as STYX_VERSION
 from styx.config import StyxConfig, load as load_config
-from styx.embedding import OllamaEmbeddingClient
+from styx.embedding import make_embedding_client
+from styx.embedding_activity import InferenceActivity
 from styx.emotional.baseline import recompute_baseline
 from styx.emotional.state import apply_instant_decay, list_active_agent_ids
-from styx.llm import LLMRateLimiter, OllamaChatClient
+from styx.host_model import HostChatClient, HostModelBroker
+from styx.http.routes.healthz import inference_status
+from styx.llm import LLMRateLimiter, make_chat_client
+from styx.storage.embedding_migrations import backfill_one
 from styx.observability.logging import setup_logging
 from styx.workers.handlers.act_residue import (
     ACT_RESIDUE_TASK_TYPE,
@@ -53,35 +55,55 @@ from styx.workers.sweep.runner import run_sweep
 log = logging.getLogger(__name__)
 
 
-def build_worker(config: StyxConfig) -> LlmWorker:
+def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
+                 inference_activity: InferenceActivity | None = None) -> LlmWorker:
     """Собрать ``LlmWorker`` со всеми handlers из текущего конфига.
 
     Чистая функция от конфига — для тестов и для main().
     """
-    llm = OllamaChatClient(
-        base_url=config.llm_url,
-        model=config.llm_model,
-        timeout_s=config.llm_timeout_s,
-        max_attempts=config.llm_max_attempts,
-    )
+    if config.host_model_tokens and broker is None:
+        raise ValueError("Host model inference requires the worker built into styx daemon run")
+    if config.llm_backend == "host":
+        if broker is None:
+            raise ValueError("Host model inference requires configured executors")
+        llm = HostChatClient(broker, "", config.llm_timeout_s)
+    else:
+        llm = make_chat_client(config)
     rate_limit = LLMRateLimiter(
         capacity=config.llm_rate_limit_capacity,
         refill_per_second=config.llm_rate_limit_refill_per_s,
     )
     # Волна 17 — embedder в worker'е для sync embed субъективных
     # writers (dialogue_batch_consolidation handler и далее).
-    embedder = OllamaEmbeddingClient(
-        base_url=config.ollama_url,
+    embedder = make_embedding_client(
+        base_url=config.embedding_url or config.ollama_url,
+        backend=config.embedding_backend,
+        api_key=config.embedding_api_key,
         model=config.embedding_model,
         dim=config.embedding_dim,
         timeout=config.embedding_timeout_s,
     )
+    activity = inference_activity or (InferenceActivity() if config.embedding_profiles else None)
     worker = LlmWorker(
         dsn=config.database_url,
         llm=llm,
         rate_limit=rate_limit,
         embedder=embedder,
+        host_model_broker=broker,
+        host_model_only=config.llm_backend == "host",
+        host_model_timeout_s=config.llm_timeout_s,
+        embedding_config=config,
+        inference_activity=activity,
     )
+
+    if activity is not None:
+        def _embedding_backfill_tick(conn) -> None:
+            if activity.allows_backfill(config.embedding_backfill_load_limit):
+                backfill_one(conn, config)
+
+        worker.register_periodic_task(
+            "embedding_backfill", config.embedding_backfill_interval_s, _embedding_backfill_tick,
+        )
 
     # Wave 7a — importance handler.
     worker.register_handler(IMPORTANCE_TASK_TYPE, create_importance_handler())
@@ -356,20 +378,6 @@ def _ping_postgres(dsn: str, *, timeout_s: float = 2.0) -> bool:
         return False
 
 
-def _ping_ollama(url: str, *, timeout_s: float = 2.0) -> bool:
-    """Лёгкий health-check Ollama — GET /. 200 → up."""
-    if not url:
-        return False
-    try:
-        req = urllib.request.Request(url.rstrip("/") + "/", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return 200 <= resp.status < 300
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return False
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def _make_liveness_collector(worker: LlmWorker, config: StyxConfig):
     """Собрать collector для ``/healthz``.
 
@@ -411,21 +419,22 @@ def _make_readiness_collector(worker: LlmWorker, config: StyxConfig):
     """
 
     threshold = config.healthz_readiness_threshold_s
-    ollama_url = config.ollama_url
-
     def collect() -> dict:
         snap = worker.health_snapshot()
         drain_age = snap["last_drain_progress_age_s"]
-        ollama_ok = _ping_ollama(ollama_url)
+        ollama, embeddings, generation, _ = inference_status(config)
+        dependencies_ok = embeddings == generation == "ok"
         if snap["uptime_s"] <= 0:
-            status = "ok" if ollama_ok else "down"
+            status = "ok" if dependencies_ok else "down"
         else:
-            status = "ok" if drain_age < threshold and ollama_ok else "down"
+            status = "ok" if drain_age < threshold and dependencies_ok else "down"
         return {
             "status": status,
             "uptime_s": round(snap["uptime_s"], 2),
             "last_drain_progress_age_s": round(drain_age, 2),
-            "ollama": "ok" if ollama_ok else "down",
+            "ollama": ollama,
+            "embeddings": embeddings,
+            "generation": generation,
             "queue": snap["queue"],
         }
 

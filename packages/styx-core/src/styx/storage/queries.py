@@ -3682,8 +3682,8 @@ def reembed_iter_targets(
     null_only: bool,
     agent_id: str | None,
     batch_size: int,
-) -> "Iterator[tuple[uuid.UUID, str]]":
-    """Cursor-pagination по id. Yields (memory_id, content).
+) -> "Iterator[tuple[uuid.UUID, str, str]]":
+    """Cursor-pagination по id. Yields (memory_id, content, agent_id).
 
     Не закрывает курсор — caller'у важно итерировать до конца либо
     рано выходить (psycopg сам соберёт мусор). UPDATE'ы embedding'ом не
@@ -3700,7 +3700,7 @@ def reembed_iter_targets(
             params = [*params_base, last_id]
         with conn.cursor() as cur:
             cur.execute(
-                f"SELECT id, content FROM memories "
+                f"SELECT id, content, agent_id FROM memories "
                 f" WHERE {cur_where} "
                 f" ORDER BY id "
                 f" LIMIT %s",
@@ -3710,7 +3710,7 @@ def reembed_iter_targets(
         if not rows:
             return
         for row in rows:
-            yield row[0], row[1]
+            yield row[0], row[1], row[2]
         last_id = rows[-1][0]
         if len(rows) < batch_size:
             return

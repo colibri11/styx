@@ -11,6 +11,8 @@ from fastapi.responses import JSONResponse
 
 from styx import __version__
 from styx.config import StyxConfig
+from styx.embedding_activity import InferenceActivity
+from styx.host_model import HostModelBroker
 from styx.http.social_auth import load_social_principals
 from styx.http.routes import (
     affect as affect_route,
@@ -23,6 +25,7 @@ from styx.http.routes import (
     dialogue as dialogue_route,
     explain as explain_route,
     healthz as healthz_route,
+    host_model as host_model_route,
     ingest as ingest_route,
     ingest_document as ingest_document_route,
     maintenance as maintenance_route,
@@ -56,22 +59,34 @@ def create_app(config: StyxConfig) -> FastAPI:
     )
     app.state.config = config
     app.state.started_at = time.monotonic()
+    app.state.host_model_broker = (
+        HostModelBroker(config.host_model_tokens) if config.host_model_tokens else None
+    )
+    activity = InferenceActivity() if config.embedding_profiles else None
+    app.state.embedding_activity = activity
+    if activity is not None:
+        @app.middleware("http")
+        async def track_inference(request: Request, call_next):
+            path = request.url.path
+            if path in {"/healthz", "/readyz"} or path.startswith("/model/host/"):
+                return await call_next(request)
+            with activity.foreground():
+                return await call_next(request)
     app.state.social_principals = load_social_principals(
         config.social_principals_file
     )
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError):
-        # Pydantic normally echoes the rejected input. Social inputs may hold
-        # private labels/evidence, so this route family returns no value copy.
+        # Pydantic normally echoes the rejected input, including private data.
         if request.url.path.startswith("/social/"):
-            return JSONResponse(
-                status_code=422,
-                content={"detail": "invalid social request"},
-            )
+            return JSONResponse(status_code=422, content={"detail": "invalid social request"})
+        if request.url.path.startswith("/model/host/"):
+            return JSONResponse(status_code=422, content={"detail": "invalid host model request"})
         return await request_validation_exception_handler(request, exc)
 
     app.include_router(healthz_route.router)
+    app.include_router(host_model_route.router)
     app.include_router(agent_route.router)
     app.include_router(sync_turn_route.router)
     app.include_router(recall_route.router)

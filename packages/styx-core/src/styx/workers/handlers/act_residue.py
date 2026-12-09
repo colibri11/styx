@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from styx.embedding import EmbeddingError
+from styx.host_model import HostModelUnavailable
 from styx.llm import OllamaTerminalError, OllamaTransientError
 from styx.storage.act_reduction import (
     ACT_RESIDUE_TASK_TYPE,
@@ -945,6 +946,8 @@ def create_act_residue_handler() -> Handler:
                 },
                 skipped_by_llm=no_residue,
             )
+        except HostModelUnavailable:
+            raise
         except OllamaTerminalError:
             return _mark_failure_result(
                 ctx,

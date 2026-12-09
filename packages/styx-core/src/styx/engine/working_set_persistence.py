@@ -43,6 +43,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from styx.engine.hot_tier import HotEntry
+from styx.embedding_profiles import lock_embedding_runtime
 from styx.emotional.state import EmotionalVector
 from styx.observability.logging import log_event
 from styx.storage.queries import (
@@ -92,6 +93,7 @@ class _ControlState:
     ]
     stop_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
+    embedding_fingerprint: str | None = None
 
 
 _CONTROLS: dict[str, _ControlState] = {}
@@ -114,6 +116,7 @@ def start(
             list[HotEntry],
         ]
     ],
+    embedding_fingerprint: str | None = None,
 ) -> None:
     """Запустить daemon-thread persistence для ``agent_id``. Если уже running — restart."""
     if interval_s <= 0:
@@ -144,6 +147,7 @@ def start(
         interval_s=interval_s,
         write_lock=write_lock,
         snapshot_fn=snapshot_fn,
+        embedding_fingerprint=embedding_fingerprint,
     )
     ctrl.thread = threading.Thread(
         target=_loop,
@@ -173,6 +177,8 @@ def stop(agent_id: str) -> None:
     try:
         focus_snap, hot_snap = ctrl.snapshot_fn()
         payload = serialize(focus_snap, hot_snap, ctrl.embedding_dim)
+        if ctrl.embedding_fingerprint is not None:
+            payload["embedding_fingerprint"] = ctrl.embedding_fingerprint
         save(ctrl.dsn, ctrl.agent_id, payload)
     except Exception as exc:  # noqa: BLE001 — fail-open
         log.warning(
@@ -229,6 +235,8 @@ def _tick(ctrl: _ControlState) -> None:
         # Нечего сохранять (state не configured).
         return
     payload = serialize(focus_snap, hot_snap, ctrl.embedding_dim)
+    if ctrl.embedding_fingerprint is not None:
+        payload["embedding_fingerprint"] = ctrl.embedding_fingerprint
     started = time.monotonic()
     save(ctrl.dsn, ctrl.agent_id, payload)
     elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -589,6 +597,8 @@ def load(
     ttl_s: float,
     hot_ttl_s: float,
     embedding_dim: int,
+    embedding_fingerprint: str | None = None,
+    allow_untagged: bool = True,
 ) -> WorkingSetSnapshot | None:
     """Читать persisted state из БД. None — cold start."""
     try:
@@ -624,6 +634,11 @@ def load(
         )
         return None
 
+    if embedding_fingerprint is not None:
+        saved_fingerprint = payload.get("embedding_fingerprint")
+        if saved_fingerprint != embedding_fingerprint and (saved_fingerprint is not None or not allow_untagged):
+            return None
+
     age_s: float
     if isinstance(updated_at, _dt.datetime):
         now = _dt.datetime.now(tz=updated_at.tzinfo or _dt.timezone.utc)
@@ -651,6 +666,14 @@ def save(dsn: str, agent_id: str, payload: dict[str, Any]) -> None:
     """INSERT ON CONFLICT DO UPDATE. Open-write-close own connection."""
     conn = psycopg.connect(dsn)
     try:
+        fingerprint = payload.get("embedding_fingerprint")
+        if fingerprint is not None:
+            lock_embedding_runtime(conn)
+            bound = conn.execute(
+                "SELECT fingerprint FROM embedding_active_profiles WHERE agent_id=%s", (agent_id,),
+            ).fetchone()
+            if bound is not None and bound[0] != fingerprint:
+                return
         with conn.cursor() as cur:
             cur.execute(
                 """

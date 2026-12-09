@@ -17,7 +17,10 @@ import psycopg
 from fastapi import APIRouter, Request, Response
 
 from styx import __version__
+from styx.config import StyxConfig
+from styx.host_model import HostModelBroker
 from styx.http.models import HealthzResponse, ReadyzResponse
+from styx.openai_compat import ping_models
 
 router = APIRouter()
 
@@ -44,7 +47,9 @@ def readyz(request: Request, response: Response) -> ReadyzResponse:
     config = request.app.state.config
     started_at: float = request.app.state.started_at
     uptime = time.monotonic() - started_at
-    ollama_ok = _ping_ollama(config.ollama_url)
+    ollama, embeddings, generation, available = inference_status(
+        config, request.app.state.host_model_broker,
+    )
 
     # D15: worker запущен внутри daemon — health_snapshot есть.
     worker = getattr(request.app.state, "worker", None)
@@ -59,18 +64,47 @@ def readyz(request: Request, response: Response) -> ReadyzResponse:
 
     threshold = config.healthz_readiness_threshold_s
     drain_ok = drain_age is None or drain_age < threshold
-    status = "ok" if ollama_ok and drain_ok else "down"
-    if not (ollama_ok and drain_ok):
+    status = "ok" if embeddings == generation == "ok" and drain_ok else "down"
+    if status == "down":
         response.status_code = 503
 
     return ReadyzResponse(
         status=status,
         uptime_s=round(uptime, 2),
         last_drain_progress_age_s=drain_age,
-        ollama="ok" if ollama_ok else "down",
+        ollama=ollama,
+        embeddings=embeddings,
+        generation=generation,
+        host_executors_ready=available,
         queue=queue_state,
         version=__version__,
     )
+
+
+def inference_status(config: StyxConfig, broker: HostModelBroker | None = None) -> tuple[str, str, str, int]:
+    embedding_url = config.embedding_url or config.ollama_url
+    if config.embedding_backend == "openai":
+        embedding_ok = ping_models(embedding_url, config.embedding_api_key)
+    else:
+        embedding_ok = _ping_ollama(embedding_url)
+
+    available = len(broker.available_agents()) if broker is not None else 0
+    if config.llm_backend == "host":
+        generation_ok = available > 0
+    elif config.llm_backend == "openai":
+        generation_ok = ping_models(config.llm_url, config.llm_api_key)
+    elif config.embedding_backend == "ollama" and config.llm_url == embedding_url:
+        generation_ok = embedding_ok
+    else:
+        generation_ok = _ping_ollama(config.llm_url)
+
+    ollama_checks = []
+    if config.embedding_backend == "ollama":
+        ollama_checks.append(embedding_ok)
+    if config.llm_backend == "ollama":
+        ollama_checks.append(generation_ok)
+    ollama = ("ok" if all(ollama_checks) else "down") if ollama_checks else "unused"
+    return ollama, "ok" if embedding_ok else "down", "ok" if generation_ok else "down", available
 
 
 def _ping_postgres(dsn: str, *, timeout_s: float = 2.0) -> bool:

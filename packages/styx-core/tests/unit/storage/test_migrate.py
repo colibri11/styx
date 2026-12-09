@@ -88,6 +88,7 @@ def test_migration_applies_to_empty_db(clean_db: str) -> None:
             "0012_causal_rewiring.sql",
             "0013_ready_events_model_provenance.sql",
             "0014_social_attestations.sql",
+            "0015_embedding_migrations.sql",
     ]
 
     with psycopg.connect(clean_db) as conn:
@@ -112,6 +113,7 @@ def test_migration_is_idempotent(clean_db: str) -> None:
             "0012_causal_rewiring.sql",
             "0013_ready_events_model_provenance.sql",
             "0014_social_attestations.sql",
+            "0015_embedding_migrations.sql",
     ]
     assert second == []
 

@@ -45,6 +45,15 @@
         "type": "string",
         "description": "Отдельный principal-токен для явно вызванных social API; не используется для автоматической аттестации."
       },
+      "hostModelTokens": {
+        "type": "object",
+        "additionalProperties": { "type": "string", "minLength": 32 },
+        "description": "Opt-in model executor tokens by OpenClaw agent ID. Each token is bound to the corresponding Styx agent on the daemon."
+      },
+      "hostModelExecution": {
+        "enum": ["direct", "isolated"],
+        "description": "Choose direct provider completion (default) or the configured isolated agent runtime."
+      },
       "agentMapping": {
         "type": "object",
         "additionalProperties": { "type": "string" },
@@ -80,6 +89,10 @@
       "label": "Styx social principal token",
       "sensitive": true,
       "help": "Отдельный X-Styx-Social-Token. Без него social API остаётся закрыт по умолчанию."
+    },
+    "hostModelTokens": {
+      "label": "Host model executor tokens",
+      "sensitive": true
     },
     "agentMapping": {
       "label": "Agent mapping",

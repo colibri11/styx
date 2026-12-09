@@ -34,6 +34,9 @@ if TYPE_CHECKING:
 from styx import turn_state
 from styx.config import StyxConfig, load as load_config
 from styx.embedding import EmbeddingClient, EmbeddingError, make_embedding_client
+from styx.embedding_profiles import active_profile, lock_embedding_runtime
+from styx.host_model import HostChatClient, HostModelBroker
+from styx.llm import ChatClient, make_chat_client
 from styx.emotional.sentiment import (
     SentimentClient,
     make_sentiment_client,
@@ -191,8 +194,9 @@ class StyxMemoryCore:
     несколько ``StyxMemoryCore`` параллельно (по одному на agent_id).
     """
 
-    def __init__(self, agent_id: str = "") -> None:
+    def __init__(self, agent_id: str = "", *, host_model_broker: HostModelBroker | None = None) -> None:
         self._agent_id: str = (agent_id or "").strip()
+        self._host_model_broker = host_model_broker
         self._config: StyxConfig | None = None
         self._conn: psycopg.Connection | None = None
         self._queries: AgentScopedQueries | None = None
@@ -209,6 +213,14 @@ class StyxMemoryCore:
     @property
     def agent_id(self) -> str:
         return self._agent_id
+
+    def _auxiliary_client(self, config: StyxConfig, timeout_s: float) -> ChatClient | None:
+        broker = self._host_model_broker
+        if broker is not None and (self._agent_id in broker.tokens or config.llm_backend == "host"):
+            return HostChatClient(broker, self._agent_id, timeout_s)
+        if config.llm_backend != "ollama":
+            return make_chat_client(config, timeout_s=timeout_s, max_attempts=1)
+        return None
 
     # -- identity --------------------------------------------------------
 
@@ -272,22 +284,27 @@ class StyxMemoryCore:
         self._session_id = _coerce_session_id(session_id)
         self._recall_config = _build_recall_config(self._config)
 
-        self._conn = psycopg.connect(self._config.database_url)
-        self._queries = AgentScopedQueries(self._conn, self._agent_id)
-        self._embedding = make_embedding_client(
-            base_url=self._config.ollama_url,
-            model=self._config.embedding_model,
-            dim=self._config.embedding_dim,
-            timeout=self._config.embedding_timeout_s,
-        )
+        conn = psycopg.connect(self._config.database_url)
+        try:
+            with conn.transaction():
+                lock_embedding_runtime(conn)
+                profile = active_profile(conn, self._config, self._agent_id)
+                self._embedding = make_embedding_client(**profile.client_options())
+        except BaseException:
+            conn.close()
+            raise
+        self._conn = conn
+        self._queries = AgentScopedQueries(conn, self._agent_id)
 
         # Sentiment hot-path (волна 7d). Может быть выключен через
         # STYX_SENTIMENT_ENABLED=0 для тестов / debug'а.
-        if self._config.affective_transition_enabled:
+        model_available = self._config.llm_backend != "host" or self._host_model_broker is not None
+        if model_available and self._config.affective_transition_enabled:
             self._transition_observer = make_transition_observer(
                 base_url=self._config.llm_url,
                 model=self._config.llm_model,
                 timeout_s=self._config.affective_transition_timeout_s,
+                llm=self._auxiliary_client(self._config, self._config.affective_transition_timeout_s),
             )
         else:
             self._transition_observer = None
@@ -295,11 +312,12 @@ class StyxMemoryCore:
         # Legacy peer-only path оставлен как explicit rollback toggle. При
         # включённом causal observer не делаем второй LLM-call и не зеркалим
         # тон пользователя непосредственно в состояние агента.
-        if self._config.sentiment_enabled and not self._config.affective_transition_enabled:
+        if model_available and self._config.sentiment_enabled and not self._config.affective_transition_enabled:
             self._sentiment = make_sentiment_client(
                 base_url=self._config.llm_url,
                 model=self._config.llm_model,
                 timeout_s=self._config.sentiment_timeout_s,
+                llm=self._auxiliary_client(self._config, self._config.sentiment_timeout_s),
             )
         else:
             self._sentiment = None
@@ -411,6 +429,8 @@ class StyxMemoryCore:
                     ttl_s=self._config.working_set_ttl_s,
                     hot_ttl_s=self._config.hot_tier_ttl_s,
                     embedding_dim=self._config.embedding_dim,
+                    embedding_fingerprint=profile.fingerprint,
+                    allow_untagged=profile.name == "default",
                 )
             except Exception as exc:  # noqa: BLE001 — fail-open
                 log.warning("working_set_persistence load failed: %s", exc)
@@ -444,6 +464,7 @@ class StyxMemoryCore:
                 interval_s=self._config.working_set_save_interval_s,
                 write_lock=self._write_lock,
                 snapshot_fn=_snapshot_fn,
+                embedding_fingerprint=profile.fingerprint,
             )
 
         log.info(

@@ -126,6 +126,15 @@ def get_session(session_id: str = "") -> "tuple[str, StyxCoreClient] | None":
         return agent_id, client
 
 
+def has_binding(home: str, agent_id: str, base_url: str) -> bool:
+    with _LOCK:
+        state = _PROFILES.get(home)
+        return state is not None and any(
+            bound_agent == agent_id and client.base_url == base_url
+            for bound_agent, client, _ in state.bindings.values()
+        )
+
+
 def clear_session(*, client: "StyxCoreClient | None" = None,
                   hermes_home: str | None = None) -> bool:
     """Release only the caller's binding; return whether this profile is empty."""

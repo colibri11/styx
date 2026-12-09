@@ -46,7 +46,7 @@ def initialize(req: InitializeRequest, request: Request) -> InitializeResponse:
             tools=[ToolSchema(**s) for s in existing.tool_schemas],
         )
 
-    core = StyxMemoryCore(req.agent_id)
+    core = StyxMemoryCore(req.agent_id, host_model_broker=request.app.state.host_model_broker)
     core.initialize(
         session_id=req.session_id or "",
         agent_identity=req.agent_id,

@@ -30,6 +30,7 @@ import logging
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
@@ -37,8 +38,12 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from styx.embedding import EmbeddingClient
-from styx.llm import LLMRateLimiter, OllamaChatClient
+from styx.config import StyxConfig
+from styx.embedding import EmbeddingClient, make_embedding_client
+from styx.embedding_activity import InferenceActivity
+from styx.embedding_profiles import active_profile_overrides, lock_embedding_runtime
+from styx.host_model import HostChatClient, HostModelBroker, HostModelUnavailable
+from styx.llm import ChatClient, LLMRateLimiter
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +73,7 @@ class LlmTask:
     memory_id: uuid.UUID | None
     payload: dict[str, Any]
     retry_count: int
+    agent_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,7 +96,7 @@ class HandlerContext:
     """
 
     conn: psycopg.Connection
-    llm: OllamaChatClient
+    llm: ChatClient
     rate_limit: LLMRateLimiter
     logger: logging.Logger
     embedder: EmbeddingClient | None = None
@@ -151,17 +157,28 @@ class LlmWorker:
         self,
         *,
         dsn: str,
-        llm: OllamaChatClient,
+        llm: ChatClient,
         rate_limit: LLMRateLimiter,
         embedder: EmbeddingClient | None = None,
         poll_interval_s: float = POLL_INTERVAL_S,
         reap_interval_s: float = REAP_INTERVAL_S,
         stale_running_threshold_s: float = STALE_RUNNING_THRESHOLD_S,
+        host_model_broker: HostModelBroker | None = None,
+        host_model_only: bool = False,
+        host_model_timeout_s: float = 60.0,
+        embedding_config: StyxConfig | None = None,
+        inference_activity: InferenceActivity | None = None,
     ) -> None:
         self._dsn = dsn
         self._llm = llm
         self._rate_limit = rate_limit
         self._embedder = embedder
+        self._embedding_config = embedding_config
+        self._embedding_overrides: dict[str, EmbeddingClient] = {}
+        self._inference_activity = inference_activity
+        self._host_model_broker = host_model_broker
+        self._host_model_only = host_model_only
+        self._host_model_timeout_s = host_model_timeout_s
         self._poll = poll_interval_s
         self._reap_interval = reap_interval_s
         self._stale_threshold = stale_running_threshold_s
@@ -271,14 +288,30 @@ class LlmWorker:
             return True
 
         try:
+            llm = self._llm
+            broker = self._host_model_broker
+            if broker is not None and task.agent_id in broker.tokens:
+                assert task.agent_id is not None
+                llm = HostChatClient(broker, task.agent_id, self._host_model_timeout_s)
             ctx = HandlerContext(
                 conn=self._conn,
-                llm=self._llm,
+                llm=llm,
                 rate_limit=self._rate_limit,
                 logger=log,
-                embedder=self._embedder,
+                embedder=self._embedding_overrides.get(task.agent_id or "", self._embedder),
             )
-            out = handler(task, ctx)
+            activity = self._inference_activity
+            with activity.foreground() if activity else nullcontext():
+                out = handler(task, ctx)
+        except HostModelUnavailable:
+            self._conn.rollback()
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE llm_tasks SET status='pending', started_at=NULL "
+                    "WHERE id=%s AND status='running'", (task.id,),
+                )
+            self._conn.commit()
+            return True
         except Exception as exc:  # noqa: BLE001 — нам нужен любой
             self._conn.rollback()
             self._mark_failed(self._conn, task.id, exc)
@@ -375,7 +408,19 @@ class LlmWorker:
 
     def _open_conn(self) -> None:
         if self._conn is None or self._conn.closed:
-            self._conn = psycopg.connect(self._dsn)
+            conn = psycopg.connect(self._dsn)
+            try:
+                with conn.transaction():
+                    lock_embedding_runtime(conn)
+                    if self._embedding_config is not None:
+                        self._embedding_overrides = {
+                            agent: make_embedding_client(**profile.client_options())
+                            for agent, profile in active_profile_overrides(conn, self._embedding_config).items()
+                        }
+            except BaseException:
+                conn.close()
+                raise
+            self._conn = conn
 
     def _close_conn(self) -> None:
         if self._conn is not None:
@@ -408,19 +453,30 @@ class LlmWorker:
         return n
 
     def _claim_next(self, conn: psycopg.Connection) -> LlmTask | None:
+        broker = self._host_model_broker
         with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                "UPDATE llm_tasks "
-                "   SET status='running', started_at=now() "
-                " WHERE id = ( "
-                "     SELECT id FROM llm_tasks "
-                "      WHERE status='pending' "
-                "      ORDER BY created_at "
-                "      FOR UPDATE SKIP LOCKED "
-                "      LIMIT 1 "
-                " ) "
-                "RETURNING id, task_type, memory_id, payload, retry_count"
-            )
+            if broker is None and not self._embedding_overrides:
+                cur.execute(
+                    "UPDATE llm_tasks SET status='running', started_at=now() "
+                    "WHERE id=(SELECT id FROM llm_tasks WHERE status='pending' "
+                    "ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) "
+                    "RETURNING id,task_type,memory_id,payload,retry_count"
+                )
+            else:
+                cur.execute(
+                    "UPDATE llm_tasks task SET status='running', started_at=now() "
+                    "FROM (SELECT q.id, owner.agent_id FROM llm_tasks q "
+                    "      LEFT JOIN memories m ON m.id=q.memory_id "
+                    "      CROSS JOIN LATERAL (SELECT COALESCE(m.agent_id, q.payload->>'agent_id') AS agent_id) owner "
+                    "      WHERE q.status='pending' AND (q.task_type='document_chunk_embed' "
+                    "        OR owner.agent_id = ANY(%s::text[]) "
+                    "        OR (NOT %s AND NOT COALESCE(owner.agent_id = ANY(%s::text[]), false))) "
+                    "      ORDER BY q.created_at FOR UPDATE OF q SKIP LOCKED LIMIT 1) chosen "
+                    "WHERE task.id=chosen.id "
+                    "RETURNING task.id,task.task_type,task.memory_id,task.payload,task.retry_count,chosen.agent_id",
+                    (broker.available_agents() if broker else [], self._host_model_only,
+                     list(broker.tokens) if broker else []),
+                )
             row = cur.fetchone()
         conn.commit()
         if row is None:
@@ -431,6 +487,7 @@ class LlmWorker:
             memory_id=row["memory_id"],
             payload=row["payload"] or {},
             retry_count=row["retry_count"],
+            agent_id=row.get("agent_id"),
         )
 
     def _mark_done(
@@ -508,6 +565,8 @@ class LlmWorker:
         while not self._stop.is_set():
             try:
                 with psycopg.connect(self._dsn) as conn:
+                    with conn.transaction():
+                        lock_embedding_runtime(conn)
                     pt.fn(conn)
             except Exception as exc:  # noqa: BLE001
                 log.warning("periodic %s failed: %s", pt.name, exc)

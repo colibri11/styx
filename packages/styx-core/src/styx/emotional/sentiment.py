@@ -27,6 +27,7 @@ from styx.emotional.state import (
     EmotionalVector,
 )
 from styx.llm import (
+    ChatClient,
     LLMRateLimiter,
     OllamaChatClient,
     OllamaTerminalError,
@@ -147,7 +148,7 @@ class SentimentClient:
 
     def __init__(
         self,
-        llm: OllamaChatClient,
+        llm: ChatClient,
         rate_limit: LLMRateLimiter,
     ) -> None:
         self._llm = llm
@@ -241,6 +242,7 @@ def make_sentiment_client(
     base_url: str,
     model: str,
     timeout_s: float = SENTIMENT_TIMEOUT_S,
+    llm: ChatClient | None = None,
 ) -> SentimentClient:
     """Factory: создаёт OllamaChatClient + LLMRateLimiter (узкий, capacity=2)
     и возвращает SentimentClient.
@@ -249,7 +251,7 @@ def make_sentiment_client(
     (worker — отдельный sidecar-процесс, межпроцессного rate-limit нет
     в волне 7d).
     """
-    llm = OllamaChatClient(
+    llm = llm or OllamaChatClient(
         base_url=base_url,
         model=model,
         timeout_s=timeout_s,

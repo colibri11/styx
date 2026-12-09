@@ -60,9 +60,10 @@ def _agent_id_tables(conn: "psycopg.Connection") -> list[str]:
     """
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT table_name FROM information_schema.columns "
-            "WHERE column_name = 'agent_id' AND table_schema = 'public' "
-            "ORDER BY table_name"
+            "SELECT columns.table_name FROM information_schema.columns "
+            "JOIN information_schema.tables USING (table_catalog,table_schema,table_name) "
+            "WHERE column_name='agent_id' AND columns.table_schema='public' "
+            "AND table_type='BASE TABLE' ORDER BY columns.table_name"
         )
         return [row[0] for row in cur.fetchall()]
 

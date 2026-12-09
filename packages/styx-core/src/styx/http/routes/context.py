@@ -21,7 +21,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from styx.engine.context import StyxComposer
 from styx.http import registry
@@ -85,7 +85,7 @@ def build_context(req: ContextBuildRequest) -> ContextBuildResponse:
     response_model=ContextBootstrapResponse,
     dependencies=[Depends(require_auth)],
 )
-def context_bootstrap(req: ContextBootstrapRequest) -> ContextBootstrapResponse:
+def context_bootstrap(req: ContextBootstrapRequest, request: Request) -> ContextBootstrapResponse:
     """Engine first sees the session — idempotent agent/initialize.
 
     Если ``agent_id`` уже зарегистрирован — initialized=False, никакой
@@ -101,7 +101,7 @@ def context_bootstrap(req: ContextBootstrapRequest) -> ContextBootstrapResponse:
             existing.core._session_id = _coerce_session(req.session_id)
         return ContextBootstrapResponse(ok=True, initialized=False)
 
-    core = StyxMemoryCore(req.agent_id)
+    core = StyxMemoryCore(req.agent_id, host_model_broker=request.app.state.host_model_broker)
     core.initialize(
         session_id=req.session_id or "",
         agent_identity=req.agent_id,

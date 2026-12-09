@@ -795,5 +795,6 @@ assert.ok(hugeCommit.session_id.length <= 256 && hugeCommit.session_id.includes(
 assert.ok(hugeCommit.model.length <= 512 && hugeCommit.model.includes("sha256"));
 
 await import("./test-social-client.mjs");
+await import("./test-host-model.mjs");
 
 console.log("OpenClaw extension contract tests passed");

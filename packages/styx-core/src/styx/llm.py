@@ -31,9 +31,15 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
+
+import httpx
 
 from styx.observability.logging import log_event
+from styx.openai_compat import api_base_url, bearer_headers
+
+if TYPE_CHECKING:
+    from styx.config import StyxConfig
 
 log = logging.getLogger(__name__)
 
@@ -165,6 +171,14 @@ def _tolerant_json_extract(content: str) -> Any | None:
     return None
 
 
+class ChatClient(Protocol):
+    def chat_json(
+        self, messages: list[dict[str, str]], *,
+        json_schema: dict[str, Any] | None = None,
+        timeout_s: float | None = None, max_attempts: int | None = None,
+    ) -> Any: ...
+
+
 class OllamaChatClient:
     """Sync HTTP клиент для Ollama ``/api/chat`` со structured output.
 
@@ -175,6 +189,9 @@ class OllamaChatClient:
     — без exponential backoff, потому что rate-limit держится снаружи
     через ``LLMRateLimiter``.
     """
+
+    _endpoint = "/api/chat"
+    _event = "ollama_call"
 
     def __init__(
         self,
@@ -221,15 +238,8 @@ class OllamaChatClient:
         eff_timeout = timeout_s if timeout_s is not None else self._timeout
         eff_attempts = max_attempts if max_attempts is not None else self._max_attempts
 
-        url = f"{self._base_url}/api/chat"
-        payload = json.dumps(
-            {
-                "model": self._model,
-                "messages": messages,
-                "format": json_schema if json_schema is not None else "json",
-                "stream": False,
-            }
-        ).encode("utf-8")
+        url = f"{self._base_url}{self._endpoint}"
+        payload = json.dumps(self._body(messages, json_schema)).encode("utf-8")
 
         last_transient: Exception | None = None
         started = time.monotonic()
@@ -243,7 +253,7 @@ class OllamaChatClient:
                     continue
                 log_event(
                     log,
-                    "ollama_call",
+                    self._event,
                     op="chat",
                     model=self._model,
                     elapsed_ms=int((time.monotonic() - started) * 1000),
@@ -255,7 +265,7 @@ class OllamaChatClient:
             except OllamaTerminalError:
                 log_event(
                     log,
-                    "ollama_call",
+                    self._event,
                     op="chat",
                     model=self._model,
                     elapsed_ms=int((time.monotonic() - started) * 1000),
@@ -269,7 +279,7 @@ class OllamaChatClient:
             except OllamaTerminalError:
                 log_event(
                     log,
-                    "ollama_call",
+                    self._event,
                     op="chat",
                     model=self._model,
                     elapsed_ms=int((time.monotonic() - started) * 1000),
@@ -280,7 +290,7 @@ class OllamaChatClient:
                 raise
             log_event(
                 log,
-                "ollama_call",
+                self._event,
                 op="chat",
                 model=self._model,
                 elapsed_ms=int((time.monotonic() - started) * 1000),
@@ -296,6 +306,12 @@ class OllamaChatClient:
         raise OllamaTransientError("chat_json: не дошли до запроса")
 
     # ── helpers ────────────────────────────────────────────────────────
+
+    def _body(self, messages: list[dict[str, str]], json_schema: dict | None) -> dict:
+        return {
+            "model": self._model, "messages": messages, "stream": False,
+            "format": json_schema if json_schema is not None else "json",
+        }
 
     def _request(self, url: str, payload: bytes, timeout: float) -> bytes:
         req = urllib.request.Request(
@@ -346,6 +362,79 @@ class OllamaChatClient:
                 f"Ollama content не-JSON: {content[:200]!r}"
             )
         return parsed
+
+
+class OpenAIChatClient(OllamaChatClient):
+    """Uses the same bounded retry policy with the OpenAI Chat Completions wire format."""
+
+    _endpoint = "/chat/completions"
+    _event = "openai_compatible_call"
+
+    def __init__(self, *, base_url: str, model: str, api_key: str | None,
+                 json_format: str, timeout_s: float, max_attempts: int) -> None:
+        super().__init__(base_url=api_base_url(base_url), model=model,
+                         timeout_s=timeout_s, max_attempts=max_attempts)
+        self._headers = bearer_headers(api_key)
+        self._json_format = json_format
+
+    def _body(self, messages: list[dict[str, str]], json_schema: dict | None) -> dict:
+        body = {"model": self.model, "messages": messages, "stream": False}
+        if self._json_format == "json_schema" and json_schema is not None:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "styx_result", "schema": json_schema},
+            }
+        else:
+            instructions = "Return a single valid JSON value."
+            if json_schema is not None:
+                instructions += " Match this JSON Schema: " + json.dumps(json_schema, ensure_ascii=False)
+            body["messages"] = [*messages, {"role": "user", "content": instructions}]
+            if self._json_format != "prompt":
+                body["response_format"] = {"type": "json_object"}
+        return body
+
+    def _request(self, url: str, payload: bytes, timeout: float) -> bytes:
+        try:
+            response = httpx.post(
+                url, content=payload, timeout=timeout,
+                headers={"Content-Type": "application/json", **self._headers},
+            )
+        except httpx.RequestError:
+            raise OllamaTransientError("OpenAI-compatible generation endpoint unavailable") from None
+        if response.status_code in (408, 429) or response.status_code >= 500:
+            raise OllamaTransientError(f"OpenAI-compatible generation HTTP {response.status_code}")
+        if not response.is_success:
+            raise OllamaTerminalError(f"OpenAI-compatible generation HTTP {response.status_code}")
+        return response.content
+
+    def _parse(self, raw: bytes) -> Any:
+        try:
+            choice = json.loads(raw)["choices"][0]
+            if choice.get("finish_reason") in {"length", "content_filter", "tool_calls"}:
+                raise OllamaTerminalError("OpenAI-compatible generation did not finish with JSON")
+            content = choice["message"]["content"]
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            raise OllamaTerminalError("Invalid OpenAI-compatible completion envelope") from None
+        parsed = _tolerant_json_extract(content) if isinstance(content, str) else None
+        if parsed is None:
+            raise OllamaTerminalError("OpenAI-compatible completion did not contain JSON")
+        return parsed
+
+
+def make_chat_client(config: StyxConfig, *, timeout_s: float | None = None,
+                     max_attempts: int | None = None) -> ChatClient:
+    timeout = config.llm_timeout_s if timeout_s is None else timeout_s
+    attempts = config.llm_max_attempts if max_attempts is None else max_attempts
+    if config.llm_backend == "openai":
+        return OpenAIChatClient(
+            base_url=config.llm_url, model=config.llm_model, api_key=config.llm_api_key,
+            json_format=config.llm_json_format, timeout_s=timeout, max_attempts=attempts,
+        )
+    if config.llm_backend != "ollama":
+        raise ValueError("Host generation requires a registered executor")
+    return OllamaChatClient(
+        base_url=config.llm_url, model=config.llm_model, timeout_s=timeout, max_attempts=attempts,
+    )
 
 
 # ── Rate limiter ────────────────────────────────────────────────────────

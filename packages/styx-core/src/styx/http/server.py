@@ -18,6 +18,8 @@ import threading
 
 from styx.config import StyxConfig
 from styx.config import load as load_config
+from styx.embedding_activity import InferenceActivity
+from styx.host_model import HostModelBroker
 from styx.http import registry
 from styx.http.app import create_app
 from styx.observability.logging import setup_logging
@@ -39,7 +41,8 @@ def enforce_auth_or_loopback(config: StyxConfig) -> None:
         )
 
 
-def start_workers(config: StyxConfig) -> tuple[LlmWorker, threading.Thread]:
+def start_workers(config: StyxConfig, broker: HostModelBroker | None = None,
+                  inference_activity: InferenceActivity | None = None) -> tuple[LlmWorker, threading.Thread]:
     """Поднять ``LlmWorker`` в фоновом thread'е.
 
     Worker строится через ``workers.main.build_worker`` (тот же конфиг
@@ -50,7 +53,7 @@ def start_workers(config: StyxConfig) -> tuple[LlmWorker, threading.Thread]:
     Возвращает ``(worker, thread)`` — caller обязан вызвать
     ``worker.stop()`` + ``thread.join()`` при shutdown'е.
     """
-    worker = build_worker(config)
+    worker = build_worker(config, broker=broker, inference_activity=inference_activity)
     thread = threading.Thread(
         target=worker.run,
         name="styx-daemon-worker",
@@ -82,7 +85,8 @@ def run_daemon(*, bind: str | None = None, port: int | None = None) -> None:
 
     # D15: worker pool в том же процессе. /readyz читает worker
     # health_snapshot через app.state.worker.
-    worker, worker_thread = start_workers(config)
+    broker = app.state.host_model_broker
+    worker, worker_thread = start_workers(config, broker, app.state.embedding_activity)
     app.state.worker = worker
 
     log.info(
@@ -105,6 +109,8 @@ def run_daemon(*, bind: str | None = None, port: int | None = None) -> None:
         # 2. Закрываем agent sessions (registry).
         try:
             worker.stop()
+            if broker is not None:
+                broker.close()
             worker_thread.join(timeout=10.0)
             if worker_thread.is_alive():
                 log.warning("worker thread did not stop within 10s")

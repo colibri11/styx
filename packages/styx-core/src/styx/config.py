@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,12 @@ class StyxConfig:
     embedding_model: str = "embeddinggemma:300m-qat-q8_0"
     embedding_dim: int = 768
     embedding_timeout_s: float = 30.0
+    embedding_backend: str = "ollama"
+    embedding_url: str | None = None
+    embedding_api_key: str | None = field(default=None, repr=False)
+    embedding_profiles: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
+    embedding_backfill_interval_s: float = 2.0
+    embedding_backfill_load_limit: float = 0.65
     # LLM chat (qwen3:4b-local) — отдельный URL/модель от embedding'а.
     # По умолчанию используется тот же endpoint что embedding (qwen3 и
     # embeddinggemma могут жить на одной Ollama).
@@ -33,6 +40,11 @@ class StyxConfig:
     llm_model: str = "qwen3:4b-local"
     llm_timeout_s: float = 60.0
     llm_max_attempts: int = 2
+    llm_backend: str = "ollama"
+    llm_api_key: str | None = field(default=None, repr=False)
+    llm_json_format: str = "json_schema"
+    # A separate executor credential for each host-routed Styx agent.
+    host_model_tokens: dict[str, str] = field(default_factory=dict, repr=False)
     llm_rate_limit_capacity: int = 4
     llm_rate_limit_refill_per_s: float = 1.0
     # Periodic sweep (волна 7b). Default — раз в час; в memorybox 1/день.
@@ -441,6 +453,16 @@ def load(hermes_home: str | os.PathLike[str] | None = None) -> StyxConfig:
     known = {
         "database_url",
         "ollama_url",
+        "embedding_backend",
+        "embedding_url",
+        "embedding_api_key",
+        "embedding_profiles",
+        "embedding_backfill_interval_s",
+        "embedding_backfill_load_limit",
+        "llm_backend",
+        "llm_api_key",
+        "llm_json_format",
+        "host_model_tokens",
         "embedding_model",
         "embedding_dim",
         "embedding_timeout_s",
@@ -601,18 +623,72 @@ def load(hermes_home: str | os.PathLike[str] | None = None) -> StyxConfig:
         )
 
     ollama_default = merged.get("ollama_url", "http://ollama:11434")
+    embedding_backend = merged.get("embedding_backend", "ollama")
+    llm_backend = merged.get("llm_backend", "ollama")
+    llm_json_format = merged.get("llm_json_format", "json_schema")
+    if embedding_backend not in ("ollama", "openai"):
+        raise ValueError("STYX_EMBEDDING_BACKEND must be ollama or openai")
+    if llm_backend not in ("ollama", "openai", "host"):
+        raise ValueError("STYX_LLM_BACKEND must be ollama, openai or host")
+    if llm_json_format not in ("json_schema", "json_object", "prompt"):
+        raise ValueError("STYX_LLM_JSON_FORMAT must be json_schema, json_object or prompt")
+    if embedding_backend == "openai" and not (merged.get("embedding_url") and merged.get("embedding_model")):
+        raise ValueError("OpenAI embeddings require STYX_EMBEDDING_URL and STYX_EMBEDDING_MODEL")
+    if llm_backend == "openai" and not (merged.get("llm_url") and merged.get("llm_model")):
+        raise ValueError("OpenAI generation requires STYX_LLM_URL and STYX_LLM_MODEL")
+    host_model_tokens = merged.get("host_model_tokens", {})
+    if isinstance(host_model_tokens, str):
+        try:
+            host_model_tokens = json.loads(host_model_tokens)
+        except ValueError:
+            raise ValueError("STYX_HOST_MODEL_TOKENS must be a JSON object") from None
+    if not isinstance(host_model_tokens, dict) or any(
+        not isinstance(agent, str) or not agent or len(agent) > 256
+        or not isinstance(token, str) or not token.isascii() or not token.isprintable()
+        or any(char.isspace() for char in token) or len(token) < 32
+        for agent, token in host_model_tokens.items()
+    ):
+        raise ValueError("STYX_HOST_MODEL_TOKENS must map agent IDs to separate ASCII tokens of at least 32 characters")
+    if len(set(host_model_tokens.values())) != len(host_model_tokens):
+        raise ValueError("STYX_HOST_MODEL_TOKENS must contain distinct tokens")
+    if llm_backend == "host" and not host_model_tokens:
+        raise ValueError("STYX_LLM_BACKEND=host requires STYX_HOST_MODEL_TOKENS")
+    embedding_profiles = merged.get("embedding_profiles", {})
+    if isinstance(embedding_profiles, str):
+        try:
+            embedding_profiles = json.loads(embedding_profiles)
+        except ValueError:
+            raise ValueError("STYX_EMBEDDING_PROFILES must be a JSON object") from None
+    if not isinstance(embedding_profiles, dict) or "default" in embedding_profiles:
+        raise ValueError("STYX_EMBEDDING_PROFILES must be an object without the reserved name 'default'")
+    embedding_backfill_interval_s = float(merged.get("embedding_backfill_interval_s", 2.0))
+    embedding_backfill_load_limit = float(merged.get("embedding_backfill_load_limit", 0.65))
+    if not math.isfinite(embedding_backfill_interval_s) or embedding_backfill_interval_s < 1:
+        raise ValueError("STYX_EMBEDDING_BACKFILL_INTERVAL_S must be at least 1 second")
+    if not 0 < embedding_backfill_load_limit <= 1:
+        raise ValueError("STYX_EMBEDDING_BACKFILL_LOAD_LIMIT must be in (0, 1]")
     return StyxConfig(
         database_url=dsn,
         ollama_url=ollama_default,
         embedding_model=merged.get("embedding_model", "embeddinggemma:300m-qat-q8_0"),
         embedding_dim=int(merged.get("embedding_dim", 768)),
         embedding_timeout_s=float(merged.get("embedding_timeout_s", 30.0)),
+        embedding_backend=embedding_backend,
+        embedding_url=merged.get("embedding_url"),
+        embedding_api_key=merged.get("embedding_api_key"),
+        embedding_profiles=embedding_profiles,
+        embedding_backfill_interval_s=embedding_backfill_interval_s,
+        embedding_backfill_load_limit=embedding_backfill_load_limit,
         # LLM-defaults: если llm_url не задан — используем тот же что
         # ollama_url (qwen3 на той же Ollama что embeddinggemma).
         llm_url=merged.get("llm_url", ollama_default),
         llm_model=merged.get("llm_model", "qwen3:4b-local"),
         llm_timeout_s=float(merged.get("llm_timeout_s", 60.0)),
         llm_max_attempts=int(merged.get("llm_max_attempts", 2)),
+        llm_backend=llm_backend,
+        llm_api_key=merged.get("llm_api_key"),
+        llm_json_format=llm_json_format,
+        host_model_tokens=host_model_tokens,
         llm_rate_limit_capacity=int(merged.get("llm_rate_limit_capacity", 4)),
         llm_rate_limit_refill_per_s=float(
             merged.get("llm_rate_limit_refill_per_s", 1.0)
@@ -927,6 +1003,12 @@ def _read_env() -> dict[str, Any]:
             or os.environ.get("DATABASE_URL")
         ),
         "ollama_url": os.environ.get("STYX_OLLAMA_URL"),
+        "embedding_backend": os.environ.get("STYX_EMBEDDING_BACKEND"),
+        "embedding_url": os.environ.get("STYX_EMBEDDING_URL"),
+        "embedding_api_key": os.environ.get("STYX_EMBEDDING_API_KEY"),
+        "embedding_profiles": os.environ.get("STYX_EMBEDDING_PROFILES"),
+        "embedding_backfill_interval_s": os.environ.get("STYX_EMBEDDING_BACKFILL_INTERVAL_S"),
+        "embedding_backfill_load_limit": os.environ.get("STYX_EMBEDDING_BACKFILL_LOAD_LIMIT"),
         "embedding_model": os.environ.get("STYX_EMBEDDING_MODEL"),
         "embedding_dim": (
             int(os.environ["STYX_EMBEDDING_DIM"])
@@ -939,6 +1021,10 @@ def _read_env() -> dict[str, Any]:
             else None
         ),
         "llm_url": os.environ.get("STYX_LLM_URL"),
+        "llm_backend": os.environ.get("STYX_LLM_BACKEND"),
+        "llm_api_key": os.environ.get("STYX_LLM_API_KEY"),
+        "llm_json_format": os.environ.get("STYX_LLM_JSON_FORMAT"),
+        "host_model_tokens": os.environ.get("STYX_HOST_MODEL_TOKENS"),
         "llm_model": os.environ.get("STYX_LLM_MODEL"),
         "llm_timeout_s": (
             float(os.environ["STYX_LLM_TIMEOUT_S"])

@@ -24,13 +24,20 @@ import urllib.error
 import urllib.request
 from typing import Protocol
 
+import httpx
+
 from styx.observability.logging import log_event
+from styx.openai_compat import api_base_url, bearer_headers
 
 log = logging.getLogger(__name__)
 
 
 class EmbeddingError(RuntimeError):
     """Любой провал embed-вызова. Caller обрабатывает."""
+
+
+class EmbeddingUnavailable(EmbeddingError):
+    """A temporary backend or capacity failure rather than invalid input."""
 
 
 class EmbeddingClient(Protocol):
@@ -95,7 +102,8 @@ class OllamaEmbeddingClient:
                 success=False,
                 error=f"http_{e.code}",
             )
-            raise EmbeddingError(f"Ollama HTTP {e.code}: {e.reason}") from e
+            error_type = EmbeddingUnavailable if e.code in (408, 429) or e.code >= 500 else EmbeddingError
+            raise error_type(f"Ollama HTTP {e.code}: {e.reason}") from e
         except urllib.error.URLError as e:
             log_event(
                 log,
@@ -106,7 +114,7 @@ class OllamaEmbeddingClient:
                 success=False,
                 error="unreachable",
             )
-            raise EmbeddingError(f"Ollama unreachable: {e.reason}") from e
+            raise EmbeddingUnavailable(f"Ollama unreachable: {e.reason}") from e
         except TimeoutError as e:
             log_event(
                 log,
@@ -117,7 +125,7 @@ class OllamaEmbeddingClient:
                 success=False,
                 error="timeout",
             )
-            raise EmbeddingError(f"Ollama timeout after {self._timeout}s") from e
+            raise EmbeddingUnavailable(f"Ollama timeout after {self._timeout}s") from e
 
         try:
             data = json.loads(raw)
@@ -146,6 +154,49 @@ class OllamaEmbeddingClient:
             success=True,
         )
         return [float(x) for x in vec]
+
+
+class OpenAIEmbeddingClient:
+    """Synchronous client for an OpenAI-compatible embeddings endpoint."""
+
+    def __init__(self, *, base_url: str, model: str, dim: int, timeout: float,
+                 api_key: str | None = None) -> None:
+        self._url = f"{api_base_url(base_url)}/embeddings"
+        self._model = model
+        self._dim = dim
+        self._timeout = timeout
+        self._headers = bearer_headers(api_key)
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    def embed(self, text: str) -> list[float]:
+        if not text:
+            raise EmbeddingError("embed: empty input")
+        try:
+            response = httpx.post(
+                self._url, json={"model": self._model, "input": text, "encoding_format": "float"},
+                headers=self._headers, timeout=self._timeout,
+            )
+        except httpx.RequestError:
+            raise EmbeddingUnavailable("OpenAI-compatible embedding endpoint unavailable") from None
+        if not response.is_success:
+            error_type = (EmbeddingUnavailable if response.status_code in (408, 429)
+                          or response.status_code >= 500 else EmbeddingError)
+            raise error_type(f"OpenAI-compatible embedding HTTP {response.status_code}")
+        try:
+            vector = response.json()["data"][0]["embedding"]
+        except (ValueError, TypeError, KeyError, IndexError):
+            raise EmbeddingError("Invalid OpenAI-compatible embeddings response") from None
+        if not isinstance(vector, list) or len(vector) != self._dim:
+            raise EmbeddingError(f"Expected a vector with {self._dim} coordinates")
+        try:
+            if all(type(value) in (int, float) and math.isfinite(value) for value in vector):
+                return [float(value) for value in vector]
+        except OverflowError:
+            pass
+        raise EmbeddingError("Embedding contains an invalid coordinate")
 
 
 class FakeEmbeddingClient:
@@ -183,8 +234,13 @@ def make_embedding_client(
     model: str,
     dim: int,
     timeout: float = 30.0,
+    backend: str = "ollama",
+    api_key: str | None = None,
 ) -> EmbeddingClient:
-    """Factory — текущая реализация = OllamaEmbeddingClient."""
+    if backend == "openai":
+        return OpenAIEmbeddingClient(
+            base_url=base_url, model=model, dim=dim, timeout=timeout, api_key=api_key,
+        )
     return OllamaEmbeddingClient(
         base_url=base_url, model=model, dim=dim, timeout=timeout
     )

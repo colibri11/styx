@@ -27,6 +27,7 @@ from styx.emotional.state import (
     EmotionalVector,
 )
 from styx.llm import (
+    ChatClient,
     LLMRateLimiter,
     OllamaChatClient,
     OllamaTerminalError,
@@ -509,7 +510,7 @@ class TransitionObserver:
 
     def __init__(
         self,
-        llm: OllamaChatClient,
+        llm: ChatClient,
         rate_limit: LLMRateLimiter,
         *,
         timeout_s: float = TURN_OBSERVATION_TIMEOUT_S,
@@ -569,9 +570,10 @@ def make_transition_observer(
     timeout_s: float = TURN_OBSERVATION_TIMEOUT_S,
     capacity: int = 2,
     refill_per_second: float = 1.0,
+    llm: ChatClient | None = None,
 ) -> TransitionObserver:
     return TransitionObserver(
-        llm=OllamaChatClient(
+        llm=llm or OllamaChatClient(
             base_url=base_url,
             model=model,
             timeout_s=timeout_s,

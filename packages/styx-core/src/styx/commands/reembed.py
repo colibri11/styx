@@ -52,6 +52,7 @@ def run_reembed(
     dry_run: bool = False,
     batch_size: int = 50,
     rate_per_second: float = 5.0,
+    embedding_overrides: dict[str, EmbeddingClient] | None = None,
 ) -> ReembedResult:
     """Прогон бэкфилла. Не закрывает ``conn`` — caller-owned."""
     if mode not in _VALID_MODES:
@@ -81,7 +82,7 @@ def run_reembed(
     failed = 0
     started_at = time.monotonic()
 
-    for memory_id, content in reembed_iter_targets(
+    for memory_id, content, owner in reembed_iter_targets(
         conn, null_only=null_only, agent_id=agent_id, batch_size=batch_size
     ):
         if limit is not None and processed + failed >= limit:
@@ -89,7 +90,8 @@ def run_reembed(
         rate_limit.acquire()
 
         try:
-            vec = embed_client.embed(content)
+            client = embedding_overrides.get(owner, embed_client) if embedding_overrides else embed_client
+            vec = client.embed(content)
         except EmbeddingError as exc:
             failed += 1
             log.warning("reembed: embed упал для memory %s: %s", memory_id, exc)

@@ -23,6 +23,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from styx.commands.reembed import run_reembed
 from styx.embedding import make_embedding_client
+from styx.embedding_profiles import (
+    EmbeddingMigrationError,
+    active_profile,
+    active_profile_overrides,
+    embedding_profile,
+    lock_embedding_runtime,
+)
 from styx.http.auth import require_auth
 from styx.http.models import MaintenanceReembedRequest, MaintenanceReembedResponse
 
@@ -58,6 +65,7 @@ def maintenance_reembed(
             # Session-level lock: переживает per-row conn.commit() внутри
             # run_reembed. xact-level (pg_try_advisory_xact_lock) снялся бы
             # первым же коммитом — потому именно session-level.
+            lock_embedding_runtime(conn)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT pg_try_advisory_lock(%s::bigint) AS ok",
@@ -81,16 +89,20 @@ def maintenance_reembed(
 
             # Embed-клиент строим только на реальном backfill-пути (не на
             # skip/503) — конструктор дешёвый, но порядок чище.
-            embed = make_embedding_client(
-                base_url=config.ollama_url,
-                model=config.embedding_model,
-                dim=config.embedding_dim,
-                timeout=config.embedding_timeout_s,
-            )
             try:
+                if req.agent_id is not None:
+                    profile = active_profile(conn, config, req.agent_id)
+                    overrides = {}
+                else:
+                    profile = embedding_profile(config)
+                    overrides = {
+                        owner: make_embedding_client(**override.client_options())
+                        for owner, override in active_profile_overrides(conn, config).items()
+                    }
                 result = run_reembed(
                     conn=conn,
-                    embed_client=embed,
+                    embed_client=make_embedding_client(**profile.client_options()),
+                    embedding_overrides=overrides,
                     mode=req.mode,
                     agent_id=req.agent_id,
                     limit=req.limit,
@@ -115,6 +127,8 @@ def maintenance_reembed(
                     conn.commit()
                 except psycopg.Error as exc:
                     log.warning("reembed: advisory_unlock failed: %s", exc)
+    except EmbeddingMigrationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     finally:
         try:
             conn.close()

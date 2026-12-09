@@ -52,6 +52,9 @@ class ReadyzResponse(BaseModel):
     uptime_s: float
     last_drain_progress_age_s: float | None = None
     ollama: str
+    embeddings: str | None = None
+    generation: str | None = None
+    host_executors_ready: int = 0
     queue: dict[str, int] = Field(default_factory=dict)
     version: str
 

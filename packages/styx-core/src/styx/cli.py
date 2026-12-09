@@ -45,20 +45,26 @@ def cmd_reembed(args: argparse.Namespace) -> int:
     )
     from styx.config import load as load_config
     from styx.embedding import make_embedding_client
+    from styx.embedding_profiles import active_profile, active_profile_overrides, embedding_profile, lock_embedding_runtime
 
     config = load_config()
-    embed = make_embedding_client(
-        base_url=config.ollama_url,
-        model=config.embedding_model,
-        dim=config.embedding_dim,
-        timeout=config.embedding_timeout_s,
-    )
     mode = REEMBED_MODE_ALL if args.all else REEMBED_MODE_NULL_ONLY
 
     with psycopg.connect(config.database_url) as conn:
+        lock_embedding_runtime(conn)
+        if args.agent_id is not None:
+            profile = active_profile(conn, config, args.agent_id)
+            overrides = {}
+        else:
+            profile = embedding_profile(config)
+            overrides = {
+                owner: make_embedding_client(**override.client_options())
+                for owner, override in active_profile_overrides(conn, config).items()
+            }
         result = run_reembed(
             conn=conn,
-            embed_client=embed,
+            embed_client=make_embedding_client(**profile.client_options()),
+            embedding_overrides=overrides,
             mode=mode,
             agent_id=args.agent_id,
             limit=args.limit,
@@ -141,6 +147,33 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     raise SystemExit(f"unknown daemon subcommand: {args.daemon_cmd!r}")
 
 
+def cmd_embedding_migration(args: argparse.Namespace) -> int:
+    import json
+
+    import psycopg
+
+    from styx.config import load
+    from styx.embedding_profiles import EmbeddingMigrationError
+    from styx.storage import embedding_migrations as migration
+
+    config = load()
+    try:
+        with psycopg.connect(config.database_url) as conn:
+            if args.action == "start":
+                migration.start(conn, config, args.agent_id, args.target)
+            elif args.action == "activate":
+                migration.activate(conn, config, args.agent_id)
+            elif args.action == "cancel":
+                migration.cancel(conn, args.agent_id)
+            elif args.action in {"pause", "resume"}:
+                migration.set_paused(conn, args.agent_id, args.action == "pause")
+            print(json.dumps(migration.status(conn, args.agent_id), ensure_ascii=False))
+    except EmbeddingMigrationError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     from styx.observability.logging import setup_logging
 
@@ -192,6 +225,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Лимит embed-вызовов в секунду (default 5.0)"
     )
     reembed.set_defaults(func=cmd_reembed)
+
+    embedding = subparsers.add_parser("embedding-migration", help="Фоновая смена эмбеддера одного агента")
+    actions = embedding.add_subparsers(dest="action", required=True)
+    for action in ("start", "status", "pause", "resume", "cancel", "activate"):
+        subparser = actions.add_parser(action)
+        subparser.add_argument("--agent-id", required=True)
+        if action == "start":
+            subparser.add_argument("--target", required=True, help="Имя из STYX_EMBEDDING_PROFILES или default")
+        subparser.set_defaults(func=cmd_embedding_migration)
 
     rename = subparsers.add_parser(
         "rename-agent",
