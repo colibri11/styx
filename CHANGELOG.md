@@ -804,9 +804,9 @@ real-Ollama `test_classifier_real_qwen3_flips_used_in_output` PASSED +
 
 ## [styx-core 1.0.9] — 2026-07-01
 
-Defect-fix триада по отзыву девопса (живой деплой Hermes 0.17.0 на builder,
-боевой стек, 2026-07-01) — три независимых фикса observability/robustness
-фоновых pipeline'ов (ADR § 62). `styx-hermes` без изменений (1.0.9).
+По результатам эксплуатации Hermes 0.17.0 исправлены три проблемы
+наблюдаемости и надёжности фоновых процессов (ADR § 62).
+`styx-hermes` без изменений (1.0.9).
 
 ### Исправлено
 
@@ -859,10 +859,9 @@ Drift-sentinel **57/57** (0 drift); host styx-core **1292 passed / 0 failed**
 
 ### Развёртывание
 
-Редеплой styx-daemon на прод (builder / боевой стек) и рестарт залипших
-importance/usage/`memory_daily_consolidation` задач (`status=failed→pending`,
-`retry_count=0`) — **отдельным шагом prod-исполнителем** (acceptance #4 ТЗ
-#2/#3). В этот commit не входит.
+После обновления `styx-daemon` оператор отдельно перезапускает зависшие
+задачи `importance`, `usage` и `memory_daily_consolidation`
+(`status=failed→pending`, `retry_count=0`).
 
 ## [styx-hermes 1.0.9] — 2026-07-01
 
