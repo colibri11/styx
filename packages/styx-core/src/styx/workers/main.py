@@ -9,8 +9,8 @@
 
 Логика:
 
-1. Загружает StyxConfig (DSN, ollama-url, llm-параметры).
-2. Создаёт ``OllamaChatClient`` + ``LLMRateLimiter`` из конфига.
+1. Загружает StyxConfig (DSN и параметры инференса).
+2. Создаёт клиент генерации + ``LLMRateLimiter`` из конфига.
 3. Создаёт ``LlmWorker``.
 4. Регистрирует handler'ы.
 5. Перехватывает SIGTERM/SIGINT → worker.stop().
@@ -28,6 +28,7 @@ import psycopg
 from styx import __version__ as STYX_VERSION
 from styx.config import StyxConfig, load as load_config
 from styx.embedding import make_embedding_client
+from styx.embedding_profiles import embedding_profile
 from styx.embedding_activity import InferenceActivity
 from styx.emotional.baseline import recompute_baseline
 from styx.emotional.state import apply_instant_decay, list_active_agent_ids
@@ -65,7 +66,7 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
         raise ValueError("Host model inference requires the worker built into styx daemon run")
     if config.llm_backend == "host":
         if broker is None:
-            raise ValueError("Host model inference requires configured executors")
+            raise ValueError("Host model inference requires STYX_HOST_MODEL_TOKENS and styx daemon run")
         llm = HostChatClient(broker, "", config.llm_timeout_s)
     else:
         llm = make_chat_client(config)
@@ -75,14 +76,7 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
     )
     # Волна 17 — embedder в worker'е для sync embed субъективных
     # writers (dialogue_batch_consolidation handler и далее).
-    embedder = make_embedding_client(
-        base_url=config.embedding_url or config.ollama_url,
-        backend=config.embedding_backend,
-        api_key=config.embedding_api_key,
-        model=config.embedding_model,
-        dim=config.embedding_dim,
-        timeout=config.embedding_timeout_s,
-    )
+    embedder = make_embedding_client(**embedding_profile(config).client_options())
     activity = inference_activity or (InferenceActivity() if config.embedding_profiles else None)
     worker = LlmWorker(
         dsn=config.database_url,
@@ -415,7 +409,7 @@ def _make_readiness_collector(worker: LlmWorker, config: StyxConfig):
     """Собрать collector для ``/readyz``.
 
     Readiness = воркер готов делать работу. Критерии: drain прогресс
-    < threshold + Ollama ping ok.
+    < threshold + inference backends ready.
     """
 
     threshold = config.healthz_readiness_threshold_s

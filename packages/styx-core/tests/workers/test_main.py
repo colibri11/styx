@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import types
 
 import pytest
@@ -15,7 +14,7 @@ from styx.workers.handlers.act_residue import ACT_RESIDUE_TASK_TYPE
 
 
 def _config(dsn: str = "postgresql://u:p@h:5432/db") -> StyxConfig:
-    return StyxConfig(database_url=dsn)
+    return StyxConfig(database_url=dsn, llm_backend="ollama", embedding_backend="ollama")
 
 
 def test_build_worker_registers_importance_handler() -> None:
@@ -57,6 +56,7 @@ def test_act_residue_periodic_uses_retry_budget_and_commits(monkeypatch) -> None
 
     monkeypatch.setattr(subject, "run_act_residue_retry_sweep", sweep)
     cfg = StyxConfig(
+        llm_backend="ollama", embedding_backend="ollama",
         database_url="postgresql://u:p@h:5432/db",
         act_residue_retry_tick_s=7.5,
         act_residue_max_attempts=5,
@@ -76,6 +76,7 @@ def test_act_residue_periodic_uses_retry_budget_and_commits(monkeypatch) -> None
 
 def test_build_worker_uses_config_llm_settings() -> None:
     cfg = StyxConfig(
+        llm_backend="ollama", embedding_backend="ollama",
         database_url="postgresql://x@h/d",
         llm_url="http://qwen:11434",
         llm_model="some-other-model",
@@ -103,16 +104,17 @@ def test_redact_dsn_passthrough_for_unknown_format() -> None:
 # ── End-to-end CLI ─────────────────────────────────────────────────────
 
 
-def test_worker_run_once_empty_queue(migrated_db: str) -> None:
+def test_worker_run_once_empty_queue(migrated_db: str, monkeypatch) -> None:
     """``workers.main.run(once=True)`` на пустой очереди завершается 0.
 
     После Phase A ``styx`` CLI не имеет ``worker`` подкоманды (поглощено
     в ``daemon run``). Тест переписан на прямой вызов ``run(once=True)``,
     чтобы проверить тот же путь — drain очереди и exit 0.
     """
-    import os
 
-    os.environ["STYX_DATABASE_URL"] = migrated_db
+    monkeypatch.setenv("STYX_DATABASE_URL", migrated_db)
+    monkeypatch.setenv("STYX_LLM_BACKEND", "ollama")
+    monkeypatch.setenv("STYX_EMBEDDING_BACKEND", "ollama")
     from styx.workers.main import run
 
     rc = run(once=True)

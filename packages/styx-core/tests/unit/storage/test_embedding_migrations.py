@@ -19,7 +19,7 @@ NEW_VECTOR = [0.0, 1.0] + [0.0] * 766
 
 
 def _config(dsn):
-    return StyxConfig(database_url=dsn, embedding_profiles={
+    return StyxConfig(database_url=dsn, embedding_backend="ollama", embedding_profiles={
         "next": {"backend": "openai", "url": "http://vectors.test/v1", "model": "new"},
     })
 
@@ -189,3 +189,92 @@ def test_agent_rename_keeps_pending_backfill_in_its_scope(migrated_db):
         assert migration.status(conn, "before")["target_profile"] is None
         assert migration.status(conn, "after")["target_profile"] == "next"
         assert migration.status(conn, "after")["pending"] == 1
+
+
+def test_offline_resume_guard_and_scope(migrated_db, monkeypatch):
+    from dataclasses import replace
+    from styx.commands import offline_embeddings
+
+    cfg = replace(_config(migrated_db), embedding_profiles={
+        "inside": {"backend": "local", "model": "embeddinggemma:300m-qat-q8_0"},
+    })
+    monkeypatch.setattr(offline_embeddings, "check_local", lambda *_: None)
+    calls = []
+
+    class Encoder:
+        def embed(self, text):
+            calls.append(text)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return NEW_VECTOR
+
+    monkeypatch.setattr(migration, "make_embedding_client", lambda **_: Encoder())
+    now = datetime.now(timezone.utc)
+    with psycopg.connect(migrated_db, autocommit=True) as conn:
+        _memory(conn, "first", "old", now)
+        _memory(conn, "first", "recent", now + timedelta(seconds=1))
+        _memory(conn, "second", "unrelated", now)
+        with pytest.raises(EmbeddingMigrationError, match="Unbound"):
+            active_profile(conn, replace(cfg, embedding_backend="local"), "first")
+        with psycopg.connect(migrated_db) as locked:
+            lock_embedding_runtime(locked)
+            with pytest.raises(EmbeddingMigrationError, match="Stop Styx"):
+                offline_embeddings.run(cfg, "inside", None)
+        with pytest.raises(KeyboardInterrupt):
+            offline_embeddings.run(cfg, "inside", "first")
+        assert migration.status(conn, "first")["pending"] == 1
+        assert active_profile(conn, cfg, "first").name == "default"
+        offline_embeddings.run(cfg, "inside", "first")
+        assert calls == ["recent", "old", "old"]
+        assert active_profile(conn, cfg, "first").name == "inside"
+        assert active_profile(conn, cfg, "second").name == "default"
+        offline_embeddings.run(cfg, "inside", None)
+        offline_embeddings.run(cfg, "inside", None)
+        assert calls == ["recent", "old", "old", "unrelated"]
+
+
+def test_offline_cli_uses_real_weights_without_host(migrated_db, monkeypatch):
+    import os
+    from styx.cli import main
+    from styx import local_embedding
+
+    if os.getenv("STYX_TEST_LOCAL_GGUF") != "1":
+        pytest.skip("requires installed GGUF")
+    monkeypatch.setenv("STYX_DATABASE_URL", migrated_db)
+    monkeypatch.setenv("STYX_EMBEDDING_BACKEND", "ollama")
+    monkeypatch.setenv("STYX_LLM_BACKEND", "host")
+    monkeypatch.delenv("STYX_HOST_MODEL_TOKENS", raising=False)
+    monkeypatch.setenv("STYX_EMBEDDING_PROFILES", '{"inside":{"backend":"local","model":"embeddinggemma:300m-qat-q8_0"}}')
+    monkeypatch.setattr(local_embedding.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("network"))
+    with psycopg.connect(migrated_db, autocommit=True) as conn:
+        _memory(conn, "owner", "Доставка разрешена", datetime.now(timezone.utc))
+        queries = AgentScopedQueries(conn, "owner")
+        doc = queries.insert_document(source="test", char_count=10)
+        queries.insert_chunks_batch(doc, [(0, "Условия доставки", DEFAULT_VECTOR, 0, 10)])
+        assert main(["embedding-migration", "offline", "--all-agents", "--target", "inside"]) == 0
+        assert migration.status(conn, "owner")["active_profile"] == "inside"
+        rows = conn.execute(
+            "SELECT vector_dims(embedding), vector_norm(embedding), embedding<>%s::vector "
+            "FROM embedding_migration_sources", (_vector_literal(DEFAULT_VECTOR),)
+        ).fetchall()
+        assert len(rows) == 2 and all(d == 768 and abs(n - 1) < 1e-5 and changed for d, n, changed in rows)
+        assert conn.execute("SELECT count(*) FROM embedding_shadow_vectors WHERE embedding=%s::vector",
+                            (_vector_literal(DEFAULT_VECTOR),)).fetchone()[0] == 2
+
+
+def test_local_default_is_bound_on_use_but_not_dry_run(migrated_db, monkeypatch, tmp_path):
+    from dataclasses import replace
+    from styx.cli import main
+
+    monkeypatch.setenv("STYX_DATABASE_URL", migrated_db)
+    monkeypatch.setenv("STYX_EMBEDDING_BACKEND", "local")
+    cfg = StyxConfig(database_url=migrated_db)
+    assert main(["reembed", "--dry-run", "--agent-id", "fresh"]) == 0
+    with psycopg.connect(migrated_db, autocommit=True) as conn:
+        assert not conn.execute("SELECT 1 FROM embedding_active_profiles").fetchone()
+        assert active_profile(conn, cfg, "fresh").backend == "local"
+        assert conn.execute("SELECT profile FROM embedding_active_profiles").fetchone() == ("default",)
+        other = tmp_path / "other.gguf"
+        other.write_bytes(b"GGUF alternative")
+        with pytest.raises(EmbeddingMigrationError, match="changed"):
+            active_profile(conn, replace(cfg, embedding_model=str(other)), "fresh")

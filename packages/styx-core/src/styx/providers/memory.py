@@ -4130,13 +4130,13 @@ class StyxMemoryCore:
                 "env_var": "STYX_DATABASE_URL",
             },
             {
-                "key": "ollama_url",
-                "description": "Ollama endpoint для эмбеддингов",
-                "default": "http://ollama:11434",
+                "key": "embedding_backend",
+                "description": "Эмбеддинги (local, ollama, openai)",
+                "default": "local",
             },
             {
                 "key": "embedding_model",
-                "description": "Имя embedding-модели в Ollama",
+                "description": "Имя модели или абсолютный путь к GGUF для local",
                 "default": "embeddinggemma:300m-qat-q8_0",
             },
         ]

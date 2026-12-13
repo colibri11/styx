@@ -2,7 +2,7 @@
 
 - ``styx migrate [DSN]`` — применить миграции схемы Postgres.
 - ``styx reembed`` — backfill ``memories.embedding`` (NULL-fill или
-  full re-embed после смены модели).
+  full re-embed в активном профиле).
 - ``styx rename-agent <old> <new>`` — переименовать ``agent_id`` по
   всем agent-scoped таблицам (волна 32; админская миграция).
 - ``styx daemon run`` — поднять HTTP API + worker pool в одном процессе.
@@ -53,13 +53,13 @@ def cmd_reembed(args: argparse.Namespace) -> int:
     with psycopg.connect(config.database_url) as conn:
         lock_embedding_runtime(conn)
         if args.agent_id is not None:
-            profile = active_profile(conn, config, args.agent_id)
+            profile = active_profile(conn, config, args.agent_id, bind=not args.dry_run)
             overrides = {}
         else:
             profile = embedding_profile(config)
             overrides = {
                 owner: make_embedding_client(**override.client_options())
-                for owner, override in active_profile_overrides(conn, config).items()
+                for owner, override in active_profile_overrides(conn, config, bind=not args.dry_run).items()
             }
         result = run_reembed(
             conn=conn,
@@ -147,6 +147,18 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     raise SystemExit(f"unknown daemon subcommand: {args.daemon_cmd!r}")
 
 
+def cmd_embedding_model(args: argparse.Namespace) -> int:
+    from styx.local_embedding import DEFAULT_SHA256, install_default
+
+    try:
+        print(install_default(args.from_file))
+        print(f"sha256:{DEFAULT_SHA256}")
+    except (OSError, ValueError) as exc:
+        print(f"Cannot install GGUF: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_embedding_migration(args: argparse.Namespace) -> int:
     import json
 
@@ -158,6 +170,10 @@ def cmd_embedding_migration(args: argparse.Namespace) -> int:
 
     config = load()
     try:
+        if args.action == "offline":
+            from styx.commands.offline_embeddings import run
+            run(config, args.target, args.agent_id)
+            return 0
         with psycopg.connect(config.database_url) as conn:
             if args.action == "start":
                 migration.start(conn, config, args.agent_id, args.target)
@@ -203,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     mode_group.add_argument(
         "--all",
         action="store_true",
-        help="Полный re-embed (после смены модели)"
+        help="Пересчитать память в текущем профиле. Для смены модели используйте embedding-migration"
     )
     reembed.add_argument("--agent-id", help="Фильтр по agent_id")
     reembed.add_argument("--limit", type=int, help="Максимум памятей за прогон")
@@ -226,8 +242,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     reembed.set_defaults(func=cmd_reembed)
 
+    model = subparsers.add_parser("embedding-model", help="Установить проверенные веса EmbeddingGemma")
+    source = model.add_mutually_exclusive_group(required=True)
+    source.add_argument("--from-file", help="Исходный файл весов embeddinggemma:300m-qat-q8_0 из Ollama")
+    source.add_argument("--download", action="store_true", help="Скачать веса из registry.ollama.ai")
+    model.set_defaults(func=cmd_embedding_model)
+
     embedding = subparsers.add_parser("embedding-migration", help="Фоновая смена эмбеддера одного агента")
     actions = embedding.add_subparsers(dest="action", required=True)
+    offline = actions.add_parser("offline", help="Пересчитать и активировать локальную модель без daemon")
+    owners = offline.add_mutually_exclusive_group(required=True)
+    owners.add_argument("--agent-id")
+    owners.add_argument("--all-agents", action="store_true")
+    offline.add_argument("--target", required=True, help="Именованный локальный профиль")
+    offline.set_defaults(func=cmd_embedding_migration)
     for action in ("start", "status", "pause", "resume", "cancel", "activate"):
         subparser = actions.add_parser(action)
         subparser.add_argument("--agent-id", required=True)

@@ -91,13 +91,13 @@ def maintenance_reembed(
             # skip/503) — конструктор дешёвый, но порядок чище.
             try:
                 if req.agent_id is not None:
-                    profile = active_profile(conn, config, req.agent_id)
+                    profile = active_profile(conn, config, req.agent_id, bind=not req.dry_run)
                     overrides = {}
                 else:
                     profile = embedding_profile(config)
                     overrides = {
                         owner: make_embedding_client(**override.client_options())
-                        for owner, override in active_profile_overrides(conn, config).items()
+                        for owner, override in active_profile_overrides(conn, config, bind=not req.dry_run).items()
                     }
                 result = run_reembed(
                     conn=conn,

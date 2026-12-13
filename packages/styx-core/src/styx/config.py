@@ -27,20 +27,19 @@ class StyxConfig:
     embedding_model: str = "embeddinggemma:300m-qat-q8_0"
     embedding_dim: int = 768
     embedding_timeout_s: float = 30.0
-    embedding_backend: str = "ollama"
+    embedding_backend: str = "local"
     embedding_url: str | None = None
     embedding_api_key: str | None = field(default=None, repr=False)
     embedding_profiles: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
     embedding_backfill_interval_s: float = 2.0
     embedding_backfill_load_limit: float = 0.65
     # LLM chat (qwen3:4b-local) — отдельный URL/модель от embedding'а.
-    # По умолчанию используется тот же endpoint что embedding (qwen3 и
-    # embeddinggemma могут жить на одной Ollama).
+    # URL и модель ниже используются при явном выборе HTTP-бэкенда.
     llm_url: str = "http://ollama:11434"
     llm_model: str = "qwen3:4b-local"
     llm_timeout_s: float = 60.0
     llm_max_attempts: int = 2
-    llm_backend: str = "ollama"
+    llm_backend: str = "host"
     llm_api_key: str | None = field(default=None, repr=False)
     llm_json_format: str = "json_schema"
     # A separate executor credential for each host-routed Styx agent.
@@ -623,11 +622,15 @@ def load(hermes_home: str | os.PathLike[str] | None = None) -> StyxConfig:
         )
 
     ollama_default = merged.get("ollama_url", "http://ollama:11434")
-    embedding_backend = merged.get("embedding_backend", "ollama")
-    llm_backend = merged.get("llm_backend", "ollama")
+    # Older configurations specified endpoints without backend names.
+    legacy_ollama = bool(merged.get("ollama_url"))
+    embedding_backend = merged.get("embedding_backend", "ollama" if legacy_ollama or merged.get("embedding_url") else "local")
+    llm_backend = merged.get("llm_backend", "ollama" if legacy_ollama or merged.get("llm_url") else "host")
     llm_json_format = merged.get("llm_json_format", "json_schema")
-    if embedding_backend not in ("ollama", "openai"):
-        raise ValueError("STYX_EMBEDDING_BACKEND must be ollama or openai")
+    if embedding_backend == "local" and int(merged.get("embedding_dim", 768)) != 768:
+        raise ValueError("Internal embeddings require 768 dimensions")
+    if embedding_backend not in ("local", "ollama", "openai"):
+        raise ValueError("STYX_EMBEDDING_BACKEND must be local, ollama or openai")
     if llm_backend not in ("ollama", "openai", "host"):
         raise ValueError("STYX_LLM_BACKEND must be ollama, openai or host")
     if llm_json_format not in ("json_schema", "json_object", "prompt"):
@@ -651,8 +654,6 @@ def load(hermes_home: str | os.PathLike[str] | None = None) -> StyxConfig:
         raise ValueError("STYX_HOST_MODEL_TOKENS must map agent IDs to separate ASCII tokens of at least 32 characters")
     if len(set(host_model_tokens.values())) != len(host_model_tokens):
         raise ValueError("STYX_HOST_MODEL_TOKENS must contain distinct tokens")
-    if llm_backend == "host" and not host_model_tokens:
-        raise ValueError("STYX_LLM_BACKEND=host requires STYX_HOST_MODEL_TOKENS")
     embedding_profiles = merged.get("embedding_profiles", {})
     if isinstance(embedding_profiles, str):
         try:

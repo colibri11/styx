@@ -16,12 +16,16 @@ from __future__ import annotations
 import logging
 import threading
 
+import psycopg
+
 from styx.config import StyxConfig
 from styx.config import load as load_config
 from styx.embedding_activity import InferenceActivity
+from styx.embedding_profiles import active_profile_overrides, embedding_profile, lock_embedding_runtime
 from styx.host_model import HostModelBroker
 from styx.http import registry
 from styx.http.app import create_app
+from styx.local_embedding import check_local
 from styx.observability.logging import setup_logging
 from styx.workers.main import build_worker
 from styx.workers.runtime import LlmWorker
@@ -48,7 +52,7 @@ def start_workers(config: StyxConfig, broker: HostModelBroker | None = None,
     Worker строится через ``workers.main.build_worker`` (тот же конфиг
     handlers + periodic tasks что и legacy ``styx-worker`` sidecar). В
     daemon-режиме (Phase E TODO D15) worker крутится рядом с FastAPI в
-    одном процессе, разделяет StyxConfig + Postgres DSN + Ollama URL.
+    одном процессе, разделяет StyxConfig + Postgres DSN и провайдеры инференса.
 
     Возвращает ``(worker, thread)`` — caller обязан вызвать
     ``worker.stop()`` + ``thread.join()`` при shutdown'е.
@@ -81,6 +85,15 @@ def run_daemon(*, bind: str | None = None, port: int | None = None) -> None:
     setup_logging(format=config.log_format)
     enforce_auth_or_loopback(config)
 
+    if config.llm_backend == "host" and not config.host_model_tokens:
+        raise ValueError("STYX_LLM_BACKEND=host requires STYX_HOST_MODEL_TOKENS")
+
+    with psycopg.connect(config.database_url) as conn:
+        lock_embedding_runtime(conn)
+        profiles = active_profile_overrides(conn, config)
+        for profile in (embedding_profile(config), *profiles.values()):
+            if profile.backend == "local":
+                check_local(profile.model, profile.digest)
     app = create_app(config)
 
     # D15: worker pool в том же процессе. /readyz читает worker

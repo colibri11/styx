@@ -1,17 +1,4 @@
-"""Embedding client — обёртка над Ollama HTTP API.
-
-Используется в двух местах:
-- ``providers/memory.py`` — embed-after-commit hook в sync_turn.
-- ``storage/recall.py`` — embed query при recall-tool.
-
-Sync API — embed возвращает list[float] напрямую. Замер на
-embeddinggemma:300m-qat-q8_0 показал latency 54-79 ms на сообщение
-→ sync блокировка после COMMIT не вредит.
-
-Errors поднимаются как ``EmbeddingError``. Caller'ы логируют и
-оставляют ``embedding = NULL`` в БД — recall просто не подберёт такие
-memories до следующего успешного embed.
-"""
+"""Synchronous embedding clients for the local GGUF runtime and HTTP providers."""
 
 from __future__ import annotations
 
@@ -236,11 +223,17 @@ def make_embedding_client(
     timeout: float = 30.0,
     backend: str = "ollama",
     api_key: str | None = None,
+    digest: str = "",
 ) -> EmbeddingClient:
+    if backend == "local":
+        from styx.local_embedding import LocalEmbeddingClient
+        return LocalEmbeddingClient(model, dim, timeout, digest)
     if backend == "openai":
         return OpenAIEmbeddingClient(
             base_url=base_url, model=model, dim=dim, timeout=timeout, api_key=api_key,
         )
+    if backend != "ollama":
+        raise ValueError("Unknown embedding backend")
     return OllamaEmbeddingClient(
         base_url=base_url, model=model, dim=dim, timeout=timeout
     )

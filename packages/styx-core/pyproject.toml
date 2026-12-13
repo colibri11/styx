@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "styx-core"
-version = "1.9.0"
+version = "1.10.0"
 description = "Дирижёр динамической части контекстного окна LLM-агента — host-agnostic ядро."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,6 +26,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+local = ["llama-cpp-python==0.3.38"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
 
 [project.scripts]

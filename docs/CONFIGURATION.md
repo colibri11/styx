@@ -76,18 +76,21 @@ ledger не попадают. Этот HMAC доказывает владени�
 
 ### Выбор бэкенда инференса
 
-Styx настраивает генерацию и эмбеддинги отдельно. По умолчанию оба используют
-Ollama. Для vLLM, SGLang, `llama-server` и других OpenAI-совместимых серверов
+Styx настраивает генерацию и эмбеддинги отдельно. Новая установка использует
+встроенную модель GGUF и генерацию через хост. [Установка и офлайн-переход](OLLAMA_TO_LOCAL.md).
+Для старых конфигураций без явно заданного бэкенда адрес `STYX_OLLAMA_URL`
+сохраняет Ollama для обеих функций, а `STYX_LLM_URL` и `STYX_EMBEDDING_URL`
+только для соответствующей функции. Явный выбор имеет приоритет. Для vLLM, SGLang, `llama-server` и других OpenAI-совместимых серверов
 используйте режим `openai`. Передавайте точный URL базы API с нужным префиксом,
 обычно `/v1`, и имя модели, под которым её выдаёт сервер.
 
 | Переменная | Назначение |
 |---|---|
-| `STYX_LLM_BACKEND` | `ollama` по умолчанию, `openai` для Chat Completions, `host` для обязательного исполнения в Hermes/OpenClaw. |
+| `STYX_LLM_BACKEND` | `host` по умолчанию (Hermes/OpenClaw), `ollama` или `openai` для прямого вызова. |
 | `STYX_LLM_URL`, `STYX_LLM_MODEL` | Адрес API и модель для прямой генерации. |
 | `STYX_LLM_API_KEY` | Необязательный Bearer для OpenAI-совместимого сервера генерации. |
 | `STYX_LLM_JSON_FORMAT` | `json_schema` по умолчанию. `json_object` запрашивает JSON и добавляет схему в инструкции. `prompt` передаёт инструкцию и схему через текст. Styx проверяет результат обработки во всех режимах. |
-| `STYX_EMBEDDING_BACKEND` | `ollama` по умолчанию или `openai` для `/embeddings`. |
+| `STYX_EMBEDDING_BACKEND` | `local` по умолчанию, `ollama` или `openai` для HTTP. |
 | `STYX_EMBEDDING_URL`, `STYX_EMBEDDING_MODEL` | Адрес API и модель для эмбеддингов. Для Ollama адрес по умолчанию берётся из `STYX_OLLAMA_URL`. |
 | `STYX_EMBEDDING_API_KEY` | Необязательный Bearer для OpenAI-совместимого сервера эмбеддингов. |
 | `STYX_HOST_MODEL_TOKENS` | JSON-объект `{"styx-agent-id":"токен исполнителя"}`. Каждый токен генерируется отдельно, в ASCII, длиной от 32 символов. Эти агенты используют хост независимо от режима по умолчанию. |
@@ -119,16 +122,17 @@ OpenClaw по умолчанию вызывает провайдера напр�
 модели фоновые вызовы могут передавать провайдеру подготовленные данные хода
 и учитываются как дополнительные запросы к модели.
 
-Для работы без Ollama настройте `openai` для эмбеддингов и `openai` или `host`
+Для работы без Ollama настройте `local` или `openai` для эмбеддингов и `openai` или `host`
 для генерации. Провайдеры, настроенные внутри Hermes или OpenClaw, также
 могут использовать Ollama. `/readyz` показывает `embeddings`, `generation`
 и число подключённых `host_executors_ready`.
 
 | Var | Default | Назначение |
 |---|---|---|
-| `STYX_EMBEDDING_MODEL` | `embeddinggemma:300m-qat-q8_0` | Имя модели в Ollama. |
+| `STYX_EMBEDDING_MODEL` | `embeddinggemma:300m-qat-q8_0` | Имя модели или абсолютный путь к совместимому GGUF. |
+| `STYX_MODEL_DIR` | `~/.cache/styx/models` | Каталог весов по умолчанию, задаётся через окружение. |
 | `STYX_EMBEDDING_DIM` | `768` | Размерность вектора. Должна совпадать с моделью. |
-| `STYX_EMBEDDING_TIMEOUT_S` | `30` | Таймаут embed-запроса. |
+| `STYX_EMBEDDING_TIMEOUT_S` | `30` | Таймаут HTTP или ожидания доступа к локальной модели. Начатый нативный расчёт не прерывается. |
 
 ## LLM workers
 

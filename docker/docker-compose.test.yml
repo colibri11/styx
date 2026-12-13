@@ -9,12 +9,9 @@
 #   openclaw-cli      — sidecar для `openclaw plugins …` без `docker exec`,
 #                       shared network namespace с openclaw-gateway.
 #
-# Ollama — внешняя (LAN), хост через extra_hosts: `ollama:${OLLAMA_HOST_IP}`
-# из .env. IP Ollama-сервера берётся из `.env` (`OLLAMA_HOST_IP`).
-# styx-daemon и hermes-styx используют для
-# embedding (embeddinggemma:300m) + LLM (qwen3:4b-local). OpenClaw base
-# health lane не требует LLM/provider.
-#
+# Локальные веса монтируются из STYX_MODEL_DIR. Перед запуском установите
+# модель и задайте STYX_HOST_MODEL_TOKENS по docs/OLLAMA_TO_LOCAL.md.
+# Для старого стенда явно задайте оба STYX_*_BACKEND=ollama.
 # Запуск (из корня styx-репо):
 #   docker compose -f docker/docker-compose.test.yml --env-file .env up -d --wait
 #
@@ -108,6 +105,14 @@ services:
       STYX_HTTP_BIND: 0.0.0.0
       STYX_HTTP_PORT: "8788"
       STYX_HTTP_TOKEN: "${STYX_HTTP_TOKEN:-test-token-do-not-use-in-prod}"
+      STYX_EMBEDDING_BACKEND: "${STYX_EMBEDDING_BACKEND:-local}"
+      STYX_LLM_BACKEND: "${STYX_LLM_BACKEND:-host}"
+      STYX_MODEL_DIR: /opt/styx-models
+      STYX_HOST_MODEL_TOKENS:
+      STYX_EMBEDDING_PROFILES:
+      STYX_EMBEDDING_URL:
+      STYX_EMBEDDING_API_KEY:
+      STYX_LLM_API_KEY:
       STYX_OLLAMA_URL: "${STYX_OLLAMA_URL:-http://ollama:11434}"
       STYX_EMBEDDING_MODEL: "${STYX_EMBEDDING_MODEL:-embeddinggemma:300m-qat-q8_0}"
       STYX_EMBEDDING_DIM: "${STYX_EMBEDDING_DIM:-768}"
@@ -132,6 +137,7 @@ services:
     networks:
       - styx-test
     volumes:
+      - "${STYX_MODEL_DIR:-${HOME}/.cache/styx/models}:/opt/styx-models:ro"
       # Общий media-root с openclaw-сервисами — демон должен прочитать
       # файл, который записал OpenClaw runtime (см. STYX_INGEST_DOC_ROOTS).
       - styx-openclaw-media:/home/node/.openclaw/media
@@ -177,6 +183,7 @@ services:
         condition: service_healthy
     environment:
       HERMES_HOME: /opt/data
+      STYX_HOST_MODEL_TOKEN:
       HERMES_UID: "${HERMES_UID:-10000}"
       HERMES_GID: "${HERMES_GID:-10000}"
       # styx-hermes plugin берёт URL и токен через ENV.

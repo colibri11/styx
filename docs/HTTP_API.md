@@ -203,7 +203,7 @@ Liveness probe — процесс жив, Postgres ping ok.
 
 ### `GET /readyz`
 
-Readiness — Ollama ping + drain progress (если worker pool запущен).
+Readiness учитывает готовность эмбеддингов, генерации и продвижение очереди.
 
 **Response 200:**
 ```json
@@ -211,13 +211,20 @@ Readiness — Ollama ping + drain progress (если worker pool запущен)
   "status": "ok",
   "uptime_s": 12.3,
   "last_drain_progress_age_s": 0.5,
-  "ollama": "ok",
+  "ollama": "unused",
+  "embeddings": "ok",
+  "generation": "ok",
+  "host_executors_ready": 1,
   "queue": {"processed": 4, "failed": 0},
   "version": "<version>"
 }
 ```
 
-**Response 503** если Ollama недоступна.
+**Response 503** при недоступности настроенного бэкенда или остановке
+продвижения очереди сверх порога. В режиме `host` нужен хотя бы один
+подключённый исполнитель. В режиме `local` при первой проверке выполняется
+пробная векторизация, затем используется сохранённый успешный результат.
+Если Ollama не выбрана, проверка не обращается к ней.
 
 ### `POST /agent/initialize`
 
@@ -2052,7 +2059,7 @@ NULL-хвосты, а не только наблюдает счётчик `pendi
 Sync-хендлер (FastAPI оффлоудит в threadpool) — rate-limited backfill-loop
 не блокирует event loop. Конкурентность ограничена session-level advisory
 lock'ом (key `9876543211`, отдельный от sweep `9876543210`): параллельные
-вызовы не дублируют embed и не давят на Ollama — второй получит
+вызовы не дублируют embed и не перегружают модель — второй получит
 `skipped: true`.
 
 **Scope — только memories.** chunks (`chunks.embedding IS NULL`) — отдельный
@@ -2078,7 +2085,7 @@ follow-up.
   без UPDATE.
 - `batch_size` — `int ≥ 1` (default 50) — cursor-pagination batch.
 - `rate_per_second` — `float > 0` (default 5.0) — token-bucket лимит на
-  embed-вызовы к Ollama.
+  вызовы модели эмбеддингов.
 
 **Response 200:**
 ```json
@@ -2119,7 +2126,7 @@ follow-up.
 - **404** — `agent_id` не зарегистрирован (нужен `/agent/initialize` first).
 - **422** — Pydantic schema validation fail (FastAPI default).
 - **500** — внутренняя ошибка (psycopg, etc.).
-- **503** — daemon недоступен / Postgres down / Ollama down (на healthz/readyz).
+- **503** — daemon недоступен / Postgres down / inference down (на healthz/readyz).
 
 ## Examples
 

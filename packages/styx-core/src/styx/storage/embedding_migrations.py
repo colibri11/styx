@@ -139,7 +139,7 @@ def _finish_item(conn: psycopg.Connection, item: dict, content: str | None,
         conn.execute("DELETE FROM embedding_migration_queue WHERE agent_id=%s AND kind=%s AND source_id=%s", key)
 
 
-def backfill_one(conn: psycopg.Connection, config: StyxConfig) -> bool:
+def backfill_one(conn: psycopg.Connection, config: StyxConfig, *, agent_id: str | None = None) -> bool:
     """Process at most one eligible item, holding no database transaction during inference."""
     with conn.transaction():
         got_lock = conn.execute("SELECT pg_try_advisory_lock(%s)", (BACKFILL_LOCK,)).fetchone()[0]
@@ -151,7 +151,9 @@ def backfill_one(conn: psycopg.Connection, config: StyxConfig) -> bool:
                 "SELECT q.agent_id,q.kind,q.source_id,j.target_profile,j.target_fingerprint "
                 "FROM embedding_migration_queue q JOIN embedding_migrations j USING (agent_id) "
                 "WHERE NOT j.paused AND j.cooldown_until<=clock_timestamp() AND q.retry_at<=clock_timestamp() "
-                "ORDER BY q.priority DESC,q.source_created_at DESC,q.kind,q.source_id LIMIT 1"
+                "AND (%s::text IS NULL OR q.agent_id=%s) "
+                "ORDER BY q.priority DESC,q.source_created_at DESC,q.kind,q.source_id LIMIT 1",
+                (agent_id, agent_id),
             )
             item = cur.fetchone()
             if item is None:

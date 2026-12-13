@@ -1,6 +1,6 @@
 """``styx reembed`` — backfill / re-embed `memories.embedding`.
 
-Волна 7e. Утилита one-shot: при отказе Ollama hot-path оставляет
+Волна 7e. Утилита one-shot: при отказе модели hot-path оставляет
 embedding=NULL, эта команда добивает их за раз. Также покрывает
 сценарий смены модели через `--all`.
 

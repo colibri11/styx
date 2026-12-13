@@ -484,7 +484,8 @@ def test_compress_fallback_when_extension_absorbs_all() -> None:
 
 
 class _StubQueries:
-    pass
+    def recallable_ids(self, ids):
+        return set(ids)
 
 
 class _StubEmbed:

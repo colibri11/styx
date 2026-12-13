@@ -6,12 +6,18 @@
 
 - **`styx-core`** — host-agnostic ядро + HTTP API daemon
 - **`styx-hermes`** — тонкий plugin для Hermes Agent (HTTP клиент)
-- **PostgreSQL** + **Ollama** — внешние deps, как и были
+- **PostgreSQL** с pgvector. Эмбеддинги вычисляются внутри daemon.
 
 Полный архитектурный контекст — `.design/host-agnostic-split-v1.md`
 (если есть в чекауте) и `docs/HTTP_API.md`.
 
 ## 0. Breaking changes при апгрейде
+
+### v1.0.23 — переход на встроенную модель
+
+Для базы с векторами выполните [офлайн-переход](OLLAMA_TO_LOCAL.md)
+до запуска daemon. Для новой базы достаточно установить движок, веса и
+токены исполнителей. Схема 0016 сохраняется.
 
 ### v1.0.22 — активная память и привязка актов
 
@@ -282,7 +288,7 @@ Hermes-профиль) когда-либо выставлялись любые �
 |---|---|---|
 | Hermes Agent | точный tag `v1.0.3` | Проверенный canonical cognition host-контракт |
 | PostgreSQL | 18+ с расширением `pgvector` | Long-tier memories + working_set persistence |
-| Ollama | актуальная | Embedding (`embeddinggemma:300m-qat-q8_0`) + LLM workers (`qwen3:4b-local`) |
+| styx-core[local] | из lock-файла | Встроенная EmbeddingGemma, 768 координат |
 | Python | 3.11+ | Для `styx-core` daemon (минимальный slim Python) |
 | `uv` | 0.5+ | Установка пакетов (стандарт workspace) |
 
@@ -291,11 +297,7 @@ Postgres инициализирован:
 CREATE EXTENSION IF NOT EXISTS vector;
 ```
 
-Ollama имеет обе модели:
-```
-ollama pull embeddinggemma:300m-qat-q8_0
-ollama pull qwen3:4b-local
-```
+Для генерации настройте [исполнителя хоста](CONFIGURATION.md#выбор-бэкенда-инференса).
 
 ## 2. Install
 
@@ -328,7 +330,8 @@ legacy fallback не считается проверкой семантики Wa
 
 ```bash
 cd /path/to/styx
-uv sync
+uv sync --all-packages --extra local
+.venv/bin/styx embedding-model --download
 ```
 
 `uv sync` ставит и `styx-core`, и `styx-hermes` как editable из workspace.
@@ -421,7 +424,8 @@ export STYX_DATABASE_URL="postgresql://user:pass@host:5432/styx"
 Запускается отдельным процессом (systemd unit / docker container):
 ```bash
 export STYX_DATABASE_URL="postgresql://user:pass@host:5432/styx"
-export STYX_OLLAMA_URL="http://ollama:11434"
+export STYX_EMBEDDING_BACKEND=local STYX_LLM_BACKEND=host
+: "${STYX_HOST_MODEL_TOKENS:?Configure a host executor first}"
 export STYX_HTTP_BIND="127.0.0.1"   # или 0.0.0.0 для удалённого Hermes
 export STYX_HTTP_TOKEN="$(openssl rand -hex 32)"  # обязательно если bind != loopback
 .venv/bin/styx daemon run
@@ -443,11 +447,10 @@ hermes
 `styx_hermes` plugin при старте сделает `POST /agent/initialize` к daemon'у.
 Если daemon недоступен — Hermes упадёт с понятной ошибкой.
 
-### 4.3. Postgres + Ollama
+### 4.3. PostgreSQL и локальная модель
 
-Стандартный hosting. Доступ из обоих процессов (Hermes + daemon) на:
-- Postgres: `STYX_DATABASE_URL`
-- Ollama: `STYX_OLLAMA_URL`
+Daemon получает `STYX_DATABASE_URL` и доступ на чтение к `STYX_MODEL_DIR`.
+Хостам достаточно HTTP-доступа к daemon. Проверьте `/readyz` после подключения исполнителя.
 
 ### 4.4. Общий media-root (documents-канал OpenClaw)
 

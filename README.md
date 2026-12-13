@@ -65,7 +65,7 @@ daemon по HTTP. Один daemon обслуживает несколько `age
 | Работа между model calls | background workers и periodic sweepers | реализация сохраняющегося контура |
 | Cross-agent связи | shared knowledge graph с origin `agent_id` | инженерная модель; не социальная верификация личности |
 | Scoped social evidence | actor/encounter/attestation ledgers + explicit visibility grants | локальная evidence projection; не глобальный статус личности |
-| Контроль данных оператором | self-hosted PG + Ollama, host-agnostic daemon | продуктовая политика Styx |
+| Контроль данных оператором | self-hosted PG + локальные эмбеддинги, host-agnostic daemon | продуктовая политика Styx |
 
 ### Что Styx сознательно НЕ делает
 
@@ -371,8 +371,8 @@ extensions/
                          │
             ┌────────────┴────────────┐
             ▼                         ▼
-       PostgreSQL +              Ollama (embed +
-       pgvector                  LLM workers)
+       PostgreSQL +              GGUF внутри Styx
+       pgvector                  LLM через хост
 ```
 
 - **Один daemon** обслуживает несколько `agent_id` параллельно через
@@ -396,18 +396,25 @@ extensions/
 
 ## Quickstart
 
+Для **новой базы** установите веса и настройте токен исполнителя агента.
+Для существующей базы сначала выполните [офлайн-переход с Ollama](docs/OLLAMA_TO_LOCAL.md).
+Смена способа вычисления требует проверки профиля даже при том же имени модели.
+
 ```bash
 # Workspace install
 cd /path/to/styx
-uv sync
+uv sync --all-packages --extra local
 
 # Database migrations (одноразово)
 export STYX_DATABASE_URL="postgresql://user:pass@host:5432/styx"
 .venv/bin/styx migrate
 
-# Ollama models (768-dim embeddings + background LLM workers)
-ollama pull embeddinggemma:300m-qat-q8_0
-ollama pull qwen3:4b-local
+# Примите условия использования модели перед загрузкой.
+.venv/bin/styx embedding-model --download
+export STYX_EMBEDDING_BACKEND=local STYX_LLM_BACKEND=host
+# Задайте STYX_HOST_MODEL_TOKENS и тот же секрет на стороне хоста.
+# Подробности в docs/OLLAMA_TO_LOCAL.md.
+: "${STYX_HOST_MODEL_TOKENS:?Configure a host executor first}"
 
 # Daemon
 .venv/bin/styx daemon run
@@ -454,26 +461,26 @@ LLM runbook'и (плагин-сторона):
 
 - **Python 3.11+**, `uv` workspace
 - **PostgreSQL 18 + pgvector** (HNSW для cosine similarity)
-- **Ollama** для self-hosted embeddings (`embeddinggemma:300m-qat-q8_0`)
-  и background LLM workers (`qwen3:4b-local`)
+- **llama.cpp** внутри Styx для `embeddinggemma:300m-qat-q8_0` (768 координат)
+- **Hermes или OpenClaw** для фоновой генерации
 - **FastAPI** для HTTP API daemon'а
 - **TypeScript** для OpenClaw plugin
 
-Все embeddings локальные. Зависимости от vendor LLM — только на
-прикладной стороне (LLM пишет ответ через выбранный transport:
-Anthropic / OpenAI / z.ai / Codex).
+По умолчанию эмбеддинги вычисляются локально. Фоновые задачи используют
+провайдера хоста, включая облачные модели, если они выбраны в профиле.
+Ollama и OpenAI-совместимые API доступны как опции.
 
 ---
 
 ## Статус
 
 Актуальный опубликованный релиз репозитория —
-[`v1.0.22`](https://github.com/colibri11/styx/releases/tag/v1.0.22).
-В него входят `styx-core 1.9.0`, `styx-hermes 1.8.4` и OpenClaw plugin `0.8.2`.
+[`v1.0.23`](https://github.com/colibri11/styx/releases/tag/v1.0.23).
+В него входят `styx-core 1.10.0`, `styx-hermes 1.8.5` и OpenClaw plugin `0.8.2`.
 Пакеты сохраняют независимую нумерацию; история и состав checkpoint'ов — в
 [`CHANGELOG.md`](CHANGELOG.md).
 
-Исправлены поиск после забывания и связь зависимых актов с исходными снимками.
+Styx поддерживает встроенные эмбеддинги и [офлайн-переход с Ollama](docs/OLLAMA_TO_LOCAL.md).
 Схема остаётся на `0016`. Для более ранних схем выполните `styx migrate`.
 Изменения описаны в [changelog](CHANGELOG.md).
 Совместимость проверена с Hermes `v1.0.3` и OpenClaw `2026.12.10`.

@@ -1,7 +1,7 @@
 """Healthz / Readyz endpoints — без auth, всегда доступны.
 
 Liveness: процесс жив, Postgres ping ok.
-Readiness: drain progress + Ollama ping ok.
+Readiness: drain progress and configured inference providers.
 
 Заменяет старый ``observability/healthz.py`` (stdlib HTTP server),
 который был удалён в Phase A.
@@ -83,7 +83,18 @@ def readyz(request: Request, response: Response) -> ReadyzResponse:
 
 def inference_status(config: StyxConfig, broker: HostModelBroker | None = None) -> tuple[str, str, str, int]:
     embedding_url = config.embedding_url or config.ollama_url
-    if config.embedding_backend == "openai":
+    if config.embedding_backend == "local":
+        from styx.embedding import EmbeddingError
+        from styx.embedding_profiles import EmbeddingMigrationError, embedding_profile
+        from styx.local_embedding import check_local
+
+        try:
+            profile = embedding_profile(config)
+            check_local(profile.model, profile.digest)
+            embedding_ok = True
+        except (EmbeddingError, EmbeddingMigrationError):
+            embedding_ok = False
+    elif config.embedding_backend == "openai":
         embedding_ok = ping_models(embedding_url, config.embedding_api_key)
     else:
         embedding_ok = _ping_ollama(embedding_url)

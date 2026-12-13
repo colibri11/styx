@@ -31,7 +31,8 @@ WORKDIR /opt/styx-core
 
 # Ставим в системный Python (slim — нет venv поверх). --system флаг uv
 # чтобы не строить отдельный venv внутри контейнера.
-RUN uv pip install --system --no-cache /opt/styx-core
+RUN CMAKE_BUILD_PARALLEL_LEVEL=2 CMAKE_ARGS="-DGGML_NATIVE=OFF" \
+    uv pip install --system --no-cache "/opt/styx-core[local]"
 
 # Метаданные для healthcheck'а на стороне compose.
 ENV STYX_HTTP_BIND=0.0.0.0 \
