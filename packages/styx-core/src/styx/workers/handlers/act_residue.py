@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from styx.embedding import EmbeddingError
-from styx.host_model import HostModelUnavailable
+from styx.host_model import HostModelUnavailable, HostOutputNotJson, HostOutputRejected
 from styx.llm import OllamaTerminalError, OllamaTransientError
 from styx.storage.act_reduction import (
     ACT_RESIDUE_TASK_TYPE,
@@ -26,6 +26,7 @@ from styx.storage.act_reduction import (
     DEFAULT_REDUCER_VERSION,
     TRACE_USES,
     apply_act_reduction,
+    check_parent_reduction,
     load_act_reduction_input,
     mark_act_reduction_retryable,
     mark_act_reduction_running,
@@ -869,6 +870,14 @@ def _bounded_number(
     return float(value)
 
 
+class _InvalidReduction(OllamaTerminalError):
+    """Only fixed local codes may cross the durable error boundary."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 def create_act_residue_handler() -> Handler:
     """Create the reducer handler and close its durable storage lifecycle."""
 
@@ -896,21 +905,21 @@ def create_act_residue_handler() -> Handler:
             )
             raw_input = load_act_reduction_input(ctx.conn, agent_id, act_id)
             if raw_input is None:
-                raise OllamaTerminalError("act_reduction_input_missing")
+                raise _InvalidReduction("act_reduction_input_missing")
             try:
                 current_hash = reduction_input_hash(raw_input)
             except (TypeError, ValueError) as exc:
-                raise OllamaTerminalError("invalid_reduction_input_hash", exc)
+                raise _InvalidReduction("invalid_reduction_input_hash") from exc
             if current_hash != scheduled_hash:
-                raise OllamaTerminalError("act_reduction_input_hash_mismatch")
+                raise _InvalidReduction("act_reduction_input_hash_mismatch")
             try:
                 projection, coordinates = _project_input(
                     raw_input, agent_id=agent_id, act_id=act_id
                 )
             except ValueError as exc:
-                raise OllamaTerminalError(
-                    f"invalid_reduction_input: {exc}", exc
-                )
+                raise _InvalidReduction("invalid_reduction_input") from exc
+
+            check_parent_reduction(ctx.conn, agent_id, act_id, reducer_version)
 
             canonical_input = json.dumps(
                 projection,
@@ -931,7 +940,7 @@ def create_act_residue_handler() -> Handler:
                     raw_response, coordinates
                 )
             except ValueError as exc:
-                raise OllamaTerminalError(f"schema_mismatch: {exc}", exc)
+                raise _InvalidReduction("reducer_schema_mismatch") from exc
 
             if residues:
                 if ctx.embedder is None:
@@ -974,7 +983,15 @@ def create_act_residue_handler() -> Handler:
             )
         except HostModelUnavailable:
             raise
-        except OllamaTerminalError:
+        except OllamaTerminalError as exc:
+            if isinstance(exc, _InvalidReduction):
+                code = exc.code
+            elif isinstance(exc, HostOutputRejected):
+                code = "host_output_rejected"
+            elif isinstance(exc, HostOutputNotJson):
+                code = "host_output_not_json"
+            else:
+                code = "reducer_terminal"
             return _mark_failure_result(
                 ctx,
                 task,
@@ -983,9 +1000,10 @@ def create_act_residue_handler() -> Handler:
                 reducer_version=reducer_version,
                 input_hash=scheduled_hash,
                 terminal=True,
-                error_code="reducer_terminal",
+                error_code=code,
             )
-        except ActReductionDependencyPending:
+        except ActReductionDependencyPending as exc:
+            blocked = exc.reduction_status == "terminal_failure"
             return _mark_failure_result(
                 ctx,
                 task,
@@ -993,8 +1011,8 @@ def create_act_residue_handler() -> Handler:
                 act_id=act_id,
                 reducer_version=reducer_version,
                 input_hash=scheduled_hash,
-                terminal=False,
-                error_code="dependency_pending",
+                terminal=blocked,
+                error_code="parent_terminal_failure" if blocked else "dependency_pending",
             )
         except ActReductionError:
             return _mark_failure_result(

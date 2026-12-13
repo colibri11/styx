@@ -773,6 +773,43 @@ ledger, task attempt и causal frontier должны оставаться сог
 Не включайте `channel_input`, `channel_output`, action/consequence content или
 reducer input/result или provider credentials в deploy-логи и тикеты.
 
+### Проверка фоновой редукции Hermes
+
+HTTP 200 от `/model/host/complete` подтверждает приём сообщения исполнителя.
+Итог редукции проверяйте отдельно. Для одного акта подставьте его UUID
+в запрос. Значение NULL в `same_session` означает, что сравнение недоступно.
+
+```sql
+SELECT c.id, r.status, r.attempt_count, r.last_error_code,
+       c.metadata #>> '{continuity_resolution,parent_source}' AS parent_source,
+       p.id AS parent_id, c.session_id = p.session_id AS same_session,
+       pr.status AS parent_status, pr.last_error_code AS parent_error
+FROM cognitive_acts c
+JOIN cognitive_act_reductions r ON r.agent_id = c.agent_id AND r.act_id = c.id
+LEFT JOIN cognitive_acts p ON p.agent_id = c.agent_id AND p.host_key = c.declared_parent_key
+LEFT JOIN cognitive_act_reductions pr ON pr.agent_id = p.agent_id
+     AND pr.act_id = p.id AND pr.reducer_version = r.reducer_version
+WHERE c.id = '<act_uuid>'::uuid;
+```
+
+* `host_output_rejected` означает, что исполнитель передал `invalid`.
+  При `host_output_not_json` ядро не смогло извлечь JSON из ответа `ok`.
+  При `reducer_schema_mismatch` ответ не прошёл проверку редуктора.
+* `act_reduction_input_missing`, `invalid_reduction_input_hash`,
+  `act_reduction_input_hash_mismatch` и `invalid_reduction_input` относятся
+  к подготовке данных до генерации. Прочие терминальные ошибки модели
+  сохраняют код `reducer_terminal`. Старые записи с этим кодом неоднозначны.
+* При `parent_terminal_failure` начните с родителя. Дочерний акт сохраняет
+  зависимость и завершается без повторов. При `dependency_pending` родитель
+  ещё может завершиться, действуют обычные ограничения повторов.
+
+В Hermes v1.0.3 маршрут `/v1/chat/completions` без явного
+`X-Hermes-Session-Id` вычисляет ID по профилю, системному промпту и первому
+сообщению пользователя. Разные `X-Hermes-Session-Key` допускают совпадение ID.
+Для независимых проверок используйте отдельные сессии с разными явными ID
+и сверяйте `X-Hermes-Session-Id` в ответах. Источник `explicit` означает,
+что хост передал родителя, `session_inferred` — что его выбрало ядро по сессии.
+
 ## 6. Troubleshooting
 
 ### Daemon не стартует: `STYX_HTTP_BIND=0.0.0.0 != loopback требует STYX_HTTP_TOKEN`

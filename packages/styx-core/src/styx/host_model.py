@@ -12,6 +12,14 @@ from typing import Any
 from styx.llm import OllamaTerminalError, _tolerant_json_extract
 
 
+class HostOutputRejected(OllamaTerminalError):
+    """The host executor reported invalid output."""
+
+
+class HostOutputNotJson(OllamaTerminalError):
+    """The broker could not extract JSON from a successful reply."""
+
+
 class HostModelUnavailable(RuntimeError):
     """Release the queue claim without consuming a reduction attempt."""
 
@@ -82,10 +90,10 @@ class HostModelBroker:
                     self._deferred_until[agent_id] = time.monotonic() + 5
                     raise HostModelUnavailable("Host model did not complete the request")
                 if status == "invalid":
-                    raise OllamaTerminalError("Host model rejected structured output")
+                    raise HostOutputRejected("Host model rejected structured output")
                 result = _tolerant_json_extract(content or "")
                 if result is None:
-                    raise OllamaTerminalError("Host model did not return JSON")
+                    raise HostOutputNotJson("Host model did not return JSON")
                 return result
             finally:
                 del self._requests[agent_id]

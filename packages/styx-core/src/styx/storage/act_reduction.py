@@ -152,8 +152,8 @@ class ActReductionValidationError(ActReductionError):
 class ActReductionDependencyPending(ActReductionError):
     """A declared causal parent has no usable terminal reduction yet.
 
-    Worker handlers must classify this exception as transient/retryable and
-    catch it before the broader :class:`ActReductionError`.  Its fields are
+    Only terminal_failure permanently blocks the child. Other statuses
+    can progress and remain retryable. Its fields are
     controlled storage coordinates only; no host content is exposed.
     """
 
@@ -1956,6 +1956,26 @@ def _retained_frontier(
     if retained == set(original):
         return original
     return tuple(sorted(retained))
+
+
+def check_parent_reduction(
+    conn: psycopg.Connection, agent_id: str, act_id: uuid.UUID, reducer_version: str,
+) -> None:
+    """Skip inference for a permanently blocked act. Apply rechecks the frontier."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT p.id FROM cognitive_acts c "
+            "JOIN cognitive_acts p ON p.agent_id=c.agent_id AND p.host_key=c.declared_parent_key "
+            "JOIN cognitive_act_reductions r ON r.agent_id=p.agent_id AND r.act_id=p.id "
+            "WHERE c.agent_id=%s AND c.id=%s AND r.reducer_version=%s "
+            "AND r.status='terminal_failure'",
+            (agent_id, act_id, reducer_version),
+        )
+        parent = cur.fetchone()
+    if parent is not None:
+        raise ActReductionDependencyPending(
+            parent_act_id=parent["id"], reduction_status="terminal_failure",
+        )
 
 
 def _declared_parent_frontier(

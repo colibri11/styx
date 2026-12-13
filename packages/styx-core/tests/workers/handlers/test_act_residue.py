@@ -172,6 +172,7 @@ def _install_storage(monkeypatch, raw_input: dict[str, Any] | None) -> dict[str,
         "load_act_reduction_input",
         lambda _conn, _agent, _act: raw_input,
     )
+    monkeypatch.setattr(subject, "check_parent_reduction", lambda *_: None)
     monkeypatch.setattr(subject, "reduction_input_hash", _input_hash)
 
     def mark_running(*args, **kwargs):
@@ -704,8 +705,18 @@ def test_handler_rejects_stale_hash_before_llm(monkeypatch) -> None:
     result = create_act_residue_handler()(_task(payload), _ctx(llm))
     assert result.result is not None
     assert result.result["outcome"] == "terminal_failure"
+    assert result.result["error_code"] == "act_reduction_input_hash_mismatch"
     assert llm.messages == []
     assert len(calls["terminal"]) == 1
+
+
+def test_provider_terminal_error_does_not_expose_details(monkeypatch, caplog) -> None:
+    raw = _raw_input(uuid.uuid4())
+    calls = _install_storage(monkeypatch, raw)
+    llm = _ScriptedLlm(subject.OllamaTerminalError("private-provider-details"))
+    result = create_act_residue_handler()(_task(_payload(raw)), _ctx(llm))
+    assert result.result["error_code"] == "reducer_terminal"
+    assert "private-provider-details" not in caplog.text + str(result.result) + str(calls["terminal"])
 
 
 def test_handler_schema_error_is_terminal_but_transport_error_retries(
@@ -719,6 +730,7 @@ def test_handler_schema_error_is_terminal_but_transport_error_retries(
     )
     assert terminal.result is not None
     assert terminal.result["outcome"] == "terminal_failure"
+    assert terminal.result["error_code"] == "reducer_schema_mismatch"
     assert len(calls["terminal"]) == 1
 
     calls = _install_storage(monkeypatch, raw)
@@ -735,8 +747,12 @@ def test_handler_schema_error_is_terminal_but_transport_error_retries(
     assert "do-not-log-me" not in caplog.text
 
 
-def test_handler_classifies_declared_parent_dependency_as_retryable(
-    monkeypatch,
+@pytest.mark.parametrize(("status", "outcome", "code"), [
+    ("running", "retryable", "dependency_pending"),
+    ("terminal_failure", "terminal_failure", "parent_terminal_failure"),
+])
+def test_handler_rechecks_declared_parent_at_apply(
+    monkeypatch, status, outcome, code,
 ) -> None:
     act_id = uuid.uuid4()
     raw = _raw_input(act_id)
@@ -744,7 +760,7 @@ def test_handler_classifies_declared_parent_dependency_as_retryable(
 
     def dependency_pending(*_args, **_kwargs):
         raise subject.ActReductionDependencyPending(
-            parent_act_id=uuid.uuid4(), reduction_status="running"
+            parent_act_id=uuid.uuid4(), reduction_status=status
         )
 
     monkeypatch.setattr(subject, "apply_act_reduction", dependency_pending)
@@ -752,10 +768,10 @@ def test_handler_classifies_declared_parent_dependency_as_retryable(
         _task(_payload(raw)), _ctx(_ScriptedLlm(_residue_response()))
     )
     assert result.result is not None
-    assert result.result["outcome"] == "retryable"
-    assert result.result["error_code"] == "dependency_pending"
-    assert len(calls["retryable"]) == 1
-    assert calls["terminal"] == []
+    assert result.result["outcome"] == outcome
+    assert result.result["error_code"] == code
+    assert len(calls["retryable"]) == int(outcome == "retryable")
+    assert len(calls["terminal"]) == int(outcome == "terminal_failure")
 
 
 def test_handler_turns_unexpected_error_into_safe_retryable(

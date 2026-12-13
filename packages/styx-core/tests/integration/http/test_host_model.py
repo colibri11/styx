@@ -85,7 +85,14 @@ def test_host_model_queue_waits_for_its_agent_and_keeps_retryable_jobs(migrated_
             assert state(job_b) == ("done", 0, {"executor": "host"})
 
 
-def test_host_disconnect_rolls_back_the_canonical_reducer_attempt(migrated_db, monkeypatch):
+@pytest.mark.parametrize(("reply", "code"), [
+    ({"status": "retry"}, None),
+    ({"status": "ok", "text": '{"no_residue":true,"reason":"probe","residues":[]}'}, None),
+    ({"status": "invalid"}, "host_output_rejected"),
+    ({"status": "ok", "text": "not-json"}, "host_output_not_json"),
+    ({"status": "ok", "text": "{}"}, "reducer_schema_mismatch"),
+])
+def test_host_reducer_outcomes(migrated_db, monkeypatch, reply, code):
     monkeypatch.setenv("STYX_DATABASE_URL", migrated_db)
     token = "c" * 32
     config = StyxConfig(database_url=migrated_db, llm_backend="host", llm_timeout_s=5,
@@ -119,15 +126,36 @@ def test_host_disconnect_rolls_back_the_canonical_reducer_attempt(migrated_db, m
         assert request["json_schema"]
         assert "finalized_act_evidence" in request["messages"][1]["content"]
         response = client.post("/model/host/complete", headers=headers, json={
-            "agent_id": "agent", "request_id": request["request_id"], "status": "retry",
+            "agent_id": "agent", "request_id": request["request_id"], **reply,
         })
         assert response.status_code == 200
         assert future.result(timeout=3)
+        retry = reply["status"] == "retry"
+        outcome = "pending" if retry else ("terminal_failure" if code else "no_residue")
         with psycopg.connect(migrated_db) as conn:
             assert conn.execute(
                 "SELECT status,retry_count FROM llm_tasks WHERE id=%s", (job,),
-            ).fetchone() == ("pending", 0)
+            ).fetchone() == ("pending" if retry else "done", 0)
             assert conn.execute(
-                "SELECT status,attempt_count FROM cognitive_act_reductions WHERE task_id=%s", (job,),
-            ).fetchone() == ("pending", 0)
+                "SELECT status,attempt_count,last_error_code FROM cognitive_act_reductions "
+                "WHERE task_id=%s", (job,),
+            ).fetchone() == (outcome, 0 if retry else 1, code)
+
+        if code:
+            child = client.post("/cognition/commit", json={
+                "agent_id": "agent", "host_key": "next", "parent_host_key": "host-model-test",
+                "user_message": "question", "assistant_response": "bounded response",
+            })
+            assert child.status_code == 200, child.text
+            child_job = child.json()["reduction_task_id"]
+            with psycopg.connect(migrated_db) as conn:
+                conn.execute("UPDATE llm_tasks SET status='done' WHERE id<>%s AND status='pending'",
+                             (child_job,))
+            # No executor reply is supplied for the child.
+            assert worker.process_one()
+            with psycopg.connect(migrated_db) as conn:
+                assert conn.execute(
+                    "SELECT status,attempt_count,last_error_code FROM cognitive_act_reductions "
+                    "WHERE task_id=%s", (child_job,),
+                ).fetchone() == ("terminal_failure", 1, "parent_terminal_failure")
         assert client.post("/agent/shutdown", json={"agent_id": "agent"}).status_code == 204
