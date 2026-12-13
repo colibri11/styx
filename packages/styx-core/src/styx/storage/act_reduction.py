@@ -37,6 +37,7 @@ DEFAULT_REDUCER_VERSION = "act_residue_v1"
 MAX_ACTIONS = 64
 MAX_OBSERVATIONS = 16
 MAX_RESIDUES = 4
+# The retained DAG may have tips from multiple acts (schema 0012).
 MAX_CAUSAL_FRONTIER = 64
 MAX_EVIDENCE_REFS = 8
 MAX_RESIDUE_CONTENT = 2400
@@ -274,7 +275,9 @@ def causal_line_root_hash(
         raise ActReductionValidationError("causal root versions must advance")
     frontier = [str(_as_uuid(item, "predecessor_frontier")) for item in predecessor_frontier]
     if len(frontier) > MAX_CAUSAL_FRONTIER or len(set(frontier)) != len(frontier):
-        raise ActReductionValidationError("predecessor frontier must contain 0..4 unique ids")
+        raise ActReductionValidationError(
+            f"predecessor frontier must contain 0..{MAX_CAUSAL_FRONTIER} unique ids"
+        )
     nodes: list[dict[str, Any]] = []
     for ordinal, residue in enumerate(residues):
         memory_id = str(_as_uuid(residue.get("memory_id"), "memory_id"))
@@ -338,7 +341,7 @@ def load_causal_line_state(
     if not isinstance(raw_frontier, list):
         raise ActReductionConflict("line_state causal_frontier is malformed")
     frontier = tuple(_as_uuid(item, "causal_frontier") for item in raw_frontier)
-    if len(frontier) > MAX_RESIDUES or len(set(frontier)) != len(frontier):
+    if len(frontier) > MAX_CAUSAL_FRONTIER or len(set(frontier)) != len(frontier):
         raise ActReductionConflict("line_state causal_frontier is not a bounded set")
     root_hash = _validate_hash(str(row["causal_root_hash"]), "causal_root_hash")
     state = CausalLineState(
@@ -1262,7 +1265,7 @@ def _stored_frontier(row: Mapping[str, Any]) -> tuple[uuid.UUID, ...]:
     if not isinstance(value, list):
         raise ActReductionConflict("stored predecessor frontier is malformed")
     frontier = tuple(_as_uuid(item, "predecessor_frontier") for item in value)
-    if len(frontier) > MAX_RESIDUES or len(set(frontier)) != len(frontier):
+    if len(frontier) > MAX_CAUSAL_FRONTIER or len(set(frontier)) != len(frontier):
         raise ActReductionConflict("stored predecessor frontier is not bounded and unique")
     return frontier
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from unittest.mock import MagicMock
 
 import psycopg
 import pytest
@@ -12,6 +13,7 @@ from styx.storage import migrate
 from styx.storage import cognition as cognition_storage
 from styx.storage.act_reduction import (
     ACT_RESIDUE_TASK_TYPE,
+    MAX_CAUSAL_FRONTIER,
     ActReductionConflict,
     ActReductionDependencyPending,
     ActReductionValidationError,
@@ -23,6 +25,7 @@ from styx.storage.act_reduction import (
     mark_act_reduction_running,
     _model_visible_snapshot,
     _project_input_snapshot,
+    _stored_frontier,
     reduction_input_hash,
     read_predecessor_freshness,
     schedule_act_reduction,
@@ -935,6 +938,86 @@ def test_next_residue_batch_links_predecessor_frontier_and_advances_root(
         assert replay.causal_root_hash == second.causal_root_hash
         assert load_causal_line_state(conn, "agent-a").line_version == second.line_version
         conn.commit()
+
+
+@pytest.mark.parametrize("size", [0, 4, 5, 7, MAX_CAUSAL_FRONTIER])
+def test_graph_frontier_readers_preserve_all_ids(size: int) -> None:
+    frontier = [uuid.uuid4() for _ in range(size)]
+    conn = MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = {
+        "version": 1, "causal_root_hash": "a" * 64,
+        "causal_frontier": list(map(str, frontier)),
+        "causal_root_version": 1, "causal_root_act_id": None,
+    }
+    cur.fetchall.return_value = [(item,) for item in frontier]
+    assert load_causal_line_state(conn, "agent-a").frontier == tuple(frontier)
+    assert _stored_frontier({
+        "predecessor_frontier": list(map(str, frontier)),
+    }) == tuple(frontier)
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_graph_frontier_readers_reject_invalid_sets(duplicate: bool) -> None:
+    frontier = [uuid.uuid4() for _ in range(MAX_CAUSAL_FRONTIER + 1)]
+    if duplicate:
+        frontier = [frontier[0], frontier[0]]
+    conn = MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = {"causal_frontier": list(map(str, frontier))}
+    with pytest.raises(ActReductionConflict):
+        load_causal_line_state(conn, "agent-a")
+    with pytest.raises(ActReductionConflict):
+        _stored_frontier({"predecessor_frontier": list(map(str, frontier))})
+
+
+def test_branching_frontier_survives_reload_no_residue_and_merge(wave38_db: str) -> None:
+    def apply(conn, *, host_key, parent_host_key=None, residues):
+        act_id = _insert_act(conn, host_key=host_key, parent_host_key=parent_host_key)
+        scheduled = schedule_act_reduction(conn, "agent-a", act_id)
+        kwargs = dict(
+            reducer_version="act_residue_v1", input_hash=scheduled.input_hash,
+            residues=residues,
+        )
+        return act_id, kwargs, apply_act_reduction(conn, "agent-a", act_id, **kwargs)
+
+    with psycopg.connect(wave38_db) as conn:
+        apply(conn, host_key="branch-root", residues=[_residue()])
+        frontier = set()
+        for index in range(7):
+            _, _, result = apply(
+                conn, host_key=f"branch-{index}", parent_host_key="branch-root",
+                residues=[_residue(content=f"Retained branch {index}.")],
+            )
+            frontier.update(result.memory_ids)
+            assert set(load_causal_line_state(conn, "agent-a").frontier) == frontier
+        conn.commit()
+
+    with psycopg.connect(wave38_db) as conn:
+        assert set(load_causal_line_state(conn, "agent-a").frontier) == frontier
+        empty_act, empty_kwargs, empty = apply(conn, host_key="empty", residues=[])
+        assert set(empty.predecessor_frontier) == frontier
+        replay = apply_act_reduction(conn, "agent-a", empty_act, **empty_kwargs)
+        assert replay.duplicate
+        assert replay.predecessor_frontier == empty.predecessor_frontier
+        merge_act, merge_kwargs, merged = apply(
+            conn, host_key="merge", parent_host_key="empty", residues=[_residue()],
+        )
+        assert set(merged.predecessor_frontier) == frontier
+        replay = apply_act_reduction(conn, "agent-a", merge_act, **merge_kwargs)
+        assert replay.duplicate
+        assert replay.predecessor_frontier == merged.predecessor_frontier
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT source_memory_id FROM memory_lineage "
+                "WHERE target_memory_id=%s AND transform='incorporated'",
+                (merged.memory_ids[0],),
+            )
+            assert {row[0] for row in cur.fetchall()} == frontier
+        conn.commit()
+
+    with psycopg.connect(wave38_db) as conn:
+        assert load_causal_line_state(conn, "agent-a").frontier == merged.memory_ids
 
 
 def test_declared_parent_fences_out_of_order_apply_and_late_resolution(

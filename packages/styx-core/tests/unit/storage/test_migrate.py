@@ -5,6 +5,8 @@ from __future__ import annotations
 import uuid
 
 import psycopg
+import pytest
+from psycopg.types.json import Jsonb
 
 from styx.storage import migrate
 
@@ -89,6 +91,7 @@ def test_migration_applies_to_empty_db(clean_db: str) -> None:
             "0013_ready_events_model_provenance.sql",
             "0014_social_attestations.sql",
             "0015_embedding_migrations.sql",
+            "0016_act_reduction_frontier.sql",
     ]
 
     with psycopg.connect(clean_db) as conn:
@@ -114,8 +117,47 @@ def test_migration_is_idempotent(clean_db: str) -> None:
             "0013_ready_events_model_provenance.sql",
             "0014_social_attestations.sql",
             "0015_embedding_migrations.sql",
+            "0016_act_reduction_frontier.sql",
     ]
     assert second == []
+
+
+def test_0016_widens_predecessors_without_changing_stored_outcomes(clean_db: str) -> None:
+    migrations = migrate.discover_migrations()
+    legacy = [item for item in migrations if item.name <= "0015_embedding_migrations.sql"]
+    frontier = [str(uuid.uuid4()) for _ in range(4)]
+    act_id = uuid.uuid4()
+    with psycopg.connect(clean_db) as conn:
+        migrate.apply(conn, legacy)
+        conn.execute(
+            "INSERT INTO cognitive_acts(id,agent_id,host_key) VALUES (%s,'agent-a','old')",
+            (act_id,),
+        )
+        conn.execute(
+            "INSERT INTO cognitive_act_reductions "
+            "(agent_id,act_id,reducer_version,input_hash,status,output_line_version,"
+            "causal_root_hash,predecessor_frontier,result_hash,completed_at) "
+            "VALUES ('agent-a',%s,'act_residue_v1',%s,'no_residue',4,%s,%s,%s,now())",
+            (act_id, "a" * 64, "b" * 64, Jsonb(frontier), "c" * 64),
+        )
+        before = conn.execute("SELECT * FROM cognitive_act_reductions").fetchall()
+        conn.commit()
+        assert migrate.apply(conn, migrations) == ["0016_act_reduction_frontier.sql"]
+        assert conn.execute("SELECT * FROM cognitive_act_reductions").fetchall() == before
+        wide_frontier = [str(uuid.uuid4()) for _ in range(64)]
+        conn.execute(
+            "UPDATE cognitive_act_reductions SET predecessor_frontier=%s",
+            (Jsonb(wide_frontier),),
+        )
+        for update, value in [
+            ("predecessor_frontier", Jsonb(wide_frontier + [str(uuid.uuid4())])),
+            ("residue_count", 5),
+        ]:
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute(
+                    f"UPDATE cognitive_act_reductions SET {update}=%s", (value,),
+                )
+        assert migrate.apply(conn, migrations) == []
 
 
 def test_0011_upgrades_legacy_inbox_without_inventing_provenance(
