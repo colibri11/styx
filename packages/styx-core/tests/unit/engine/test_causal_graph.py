@@ -213,3 +213,24 @@ def test_wave40_counterfactual_retained_effect_and_unique_loss() -> None:
     assert unique_plan.replacement_edges == ()
     assert decision(before_unique) == "block"
     assert decision(after_unique) == "deploy"
+
+
+def test_transform_cycle_is_distinct_from_invalid_input():
+    from styx.engine.causal_graph import TransformCycleError
+
+    nodes = [_node(k) for k in "abcd"]
+    edges = [_edge("ab", "a", "b"), _edge("bc", "b", "c"), _edge("cd", "c", "d")]
+
+    def merge(sources):
+        return plan_transform(nodes, edges, source_node_ids=sources,
+                              target=_node("m"), relation="consolidated")
+
+    with pytest.raises(TransformCycleError):
+        merge(["a", "c"])
+    with pytest.raises(TransformCycleError):
+        merge(["a", "d"])
+    assert merge(["a", "b"]).close_edge_ids == ("bc",)
+    edges.append(_edge("da", "d", "a"))
+    with pytest.raises(CausalGraphError, match="cycle") as error:
+        merge(["a", "c"])
+    assert not isinstance(error.value, TransformCycleError)

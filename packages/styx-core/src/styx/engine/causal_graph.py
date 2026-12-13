@@ -22,6 +22,14 @@ class CausalGraphError(ValueError):
     """The proposed graph cannot be represented as a validated DAG."""
 
 
+class _GraphCycle(CausalGraphError):
+    """Topological sorting failed for the graph being validated."""
+
+
+class TransformCycleError(CausalGraphError):
+    """A proposed transform introduces a cycle into a valid source DAG."""
+
+
 @dataclass(frozen=True, slots=True)
 class GraphNode:
     node_id: str
@@ -187,7 +195,7 @@ def validate_graph(
                 ready.append(target)
                 ready.sort()
     if len(ordered) != len(live_ids):
-        raise CausalGraphError("causal graph contains a cycle")
+        raise _GraphCycle("causal graph contains a cycle")
 
     active_ids = {
         node.node_id for node in node_list if node.line_status == "active"
@@ -384,7 +392,13 @@ def plan_transform(
         )
         for item in edge_specs
     )
-    validation = validate_graph(transformed_nodes, retained_edges)
+    try:
+        validation = validate_graph(transformed_nodes, retained_edges)
+    except _GraphCycle as exc:
+        # A path leaving the group and returning to it now passes through
+        # the target twice. Only reject the proposal if the input was valid.
+        validate_graph(nodes, edges)
+        raise TransformCycleError("causal graph contains a cycle") from exc
     return TransformPlan(
         source_node_ids=tuple(sorted(sources)),
         target_node_id=target.node_id,
@@ -397,7 +411,7 @@ def plan_transform(
 __all__ = [
     "ALGORITHM_NAME", "ALGORITHM_VERSION", "CausalGraphError",
     "EMPTY_GRAPH_ROOT", "ForgetPlan", "GraphEdge", "GraphNode",
-    "GraphValidation", "ReplacementEdge", "TransformPlan", "canonical_hash",
+    "GraphValidation", "ReplacementEdge", "TransformCycleError", "TransformPlan", "canonical_hash",
     "causal_edge_hash", "causal_node_hash", "graph_root_hash",
     "plan_forgetting", "plan_transform", "validate_graph",
 ]

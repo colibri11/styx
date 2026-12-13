@@ -475,8 +475,8 @@ Ollama и OpenAI-совместимые API доступны как опции.
 ## Статус
 
 Актуальный опубликованный релиз репозитория —
-[`v1.0.23`](https://github.com/colibri11/styx/releases/tag/v1.0.23).
-В него входят `styx-core 1.10.0`, `styx-hermes 1.8.5` и OpenClaw plugin `0.8.2`.
+[`v1.0.24`](https://github.com/colibri11/styx/releases/tag/v1.0.24).
+В него входят `styx-core 1.10.1`, `styx-hermes 1.8.6` и OpenClaw plugin `0.8.2`.
 Пакеты сохраняют независимую нумерацию; история и состав checkpoint'ов — в
 [`CHANGELOG.md`](CHANGELOG.md).
 

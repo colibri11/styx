@@ -13,7 +13,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from styx import turn_state
-from styx.engine.causal_graph import causal_node_hash
+from styx.engine.causal_graph import CausalGraphError, causal_node_hash
 from styx.engine.memory_consolidation import MemoryConsolidationConfig
 from styx.storage import migrate
 from styx.storage.queries import (
@@ -441,3 +441,69 @@ def test_apply_sweep_per_agent_isolation(db) -> None:
             "  AND agent_id='beta'",
         )
         assert cur.fetchone()[0] == 1
+
+
+def test_cycle_proposals_are_skipped_once_without_changing_the_graph(db):
+    from styx.engine.causal_graph import causal_edge_hash
+    from styx.storage.causal_graph import load_causal_graph
+
+    # Cases 768 and 771: four layers of three nodes, all-to-all between layers.
+    nodes = _seed_canonical_memories(db, "alpha", 12)
+    hashes = dict(db.execute("SELECT id,causal_node_hash FROM memories WHERE agent_id='alpha'"))
+    db.execute("SELECT set_config('styx.causal_operation','1',true)")
+    for i in range(9):
+        for j in range(i // 3 * 3 + 3, i // 3 * 3 + 6):
+            src, dst = nodes[i], nodes[j]
+            digest = causal_edge_hash(source_hash=hashes[src], target_hash=hashes[dst],
+                                      relation="incorporated")
+            db.execute(
+                "INSERT INTO memory_lineage (agent_id,source_memory_id,target_memory_id,"
+                "transform,ordinal,edge_key,edge_provenance,relation_version,source_node_hash,"
+                "target_node_hash,valid_from_line_version,edge_hash) "
+                "VALUES ('alpha',%s,%s,'incorporated',%s,%s,'validated',1,%s,%s,0,%s)",
+                (src, dst, i % 3, f"edge-{i}-{j}", hashes[src], hashes[dst], digest),
+            )
+    sources = nodes[1::3]
+    result = _merged_result(sources)
+    apps = [_enqueue_pending_consolidation(db, "alpha", sources, task_status="done",
+                                           task_result=result) for _ in range(2)]
+    safe = _seed_canonical_memories(db, "beta", 3)
+    _enqueue_pending_consolidation(db, "beta", safe, task_status="done",
+                                   task_result=_merged_result(safe, "beta"))
+
+    def snapshot():
+        return [
+            db.execute(f"SELECT * FROM {table} WHERE agent_id='alpha' ORDER BY 1").fetchall()
+            for table in ("memories", "memory_lineage", "causal_operations", "line_state")
+        ]
+
+    before = snapshot()
+    assert len(load_causal_graph(db, "alpha")[1]) == 27
+    summary = run_memory_consolidation_apply_sweep(db)
+    db.commit()
+    assert (summary.skipped, summary.applied, summary.errors) == (2, 1, 0)
+    assert db.execute(
+        "SELECT a.status,a.new_memory_id,t.status,t.retry_count,t.result "
+        "FROM memory_consolidation_applications a JOIN llm_tasks t ON t.id=a.task_id "
+        "WHERE a.id=ANY(%s)", (apps,),
+    ).fetchall() == [("skipped", None, "done", 0, result)] * 2
+    assert snapshot() == before
+    second = run_memory_consolidation_apply_sweep(db)
+    assert (second.skipped, second.applied, second.errors, second.deferred) == (0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("failure", [CausalGraphError, psycopg.OperationalError])
+def test_apply_error_does_not_discard_proposal(db, monkeypatch, failure):
+    sources = _seed_canonical_memories(db, "alpha", 3)
+    app = _enqueue_pending_consolidation(db, "alpha", sources, task_status="done",
+                                         task_result=_merged_result(sources))
+
+    def fail(*args, **kwargs):
+        raise failure("causal graph contains a cycle")
+
+    monkeypatch.setattr("styx.workers.sweep.memory_consolidation.apply_causal_transform", fail)
+    summary = run_memory_consolidation_apply_sweep(db)
+    assert (summary.errors, summary.skipped, summary.applied) == (1, 0, 0)
+    assert db.execute(
+        "SELECT status,new_memory_id FROM memory_consolidation_applications WHERE id=%s", (app,),
+    ).fetchone() == ("pending_sleep", None)

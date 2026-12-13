@@ -24,6 +24,7 @@ from typing import Any
 import psycopg
 
 from styx import turn_state
+from styx.engine.causal_graph import TransformCycleError
 from styx.engine.memory_consolidation import (
     ClusterCandidate,
     MemoryConsolidationConfig,
@@ -307,23 +308,33 @@ def _dispatch_consolidation_application(
             queries.mark_consolidation_skipped(application_id)
             summary.skipped += 1
             return
-        operation = apply_causal_transform(
-            conn,
-            agent_id,
-            operation_key=f"consolidation_application:{application_id}",
-            operation_kind="consolidate",
-            source_memory_ids=frozen_ids,
-            content=consolidated_text,
-            embedding=embedding,
-            kind=kind,
-            visibility=visibility,
-            metadata={
-                "consolidation": {
-                    "application_id": application_id,
-                    "source_count": len(frozen_ids),
-                }
-            },
-        )
+        try:
+            # Roll back even preliminary line-state writes before marking the
+            # frozen proposal skipped in the enclosing row transaction.
+            with conn.transaction():
+                operation = apply_causal_transform(
+                    conn,
+                    agent_id,
+                    operation_key=f"consolidation_application:{application_id}",
+                    operation_kind="consolidate",
+                    source_memory_ids=frozen_ids,
+                    content=consolidated_text,
+                    embedding=embedding,
+                    kind=kind,
+                    visibility=visibility,
+                    metadata={
+                        "consolidation": {
+                            "application_id": application_id,
+                            "source_count": len(frozen_ids),
+                        }
+                    },
+                )
+        except TransformCycleError:
+            queries.mark_consolidation_skipped(application_id)
+            summary.skipped += 1
+            log.info("memory_consolidation_apply: skipped application %s (transform cycle)",
+                     application_id)
+            return
         new_memory_id = operation.target_memory_ids[0]
         queries.mark_consolidation_applied(
             application_id=application_id, new_memory_id=new_memory_id,
