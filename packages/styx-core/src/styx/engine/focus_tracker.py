@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import uuid
 from dataclasses import dataclass, field
 
 from styx.observability.logging import log_event
@@ -35,6 +36,8 @@ class FocusState:
     window: list[list[float]] = field(default_factory=list)
     cached_salient: dict | None = None
     epoch_id: int = 0
+    # Persisted blocks without source coordinates must be rebuilt on first use.
+    cached_source_ids: tuple[uuid.UUID, ...] = ()
 
 
 _STATES: dict[str, FocusState] = {}
@@ -121,11 +124,24 @@ def observe(agent_id: str, new_embed: list[float]) -> bool:
     return drift
 
 
-def set_cached(agent_id: str, salient: dict | None) -> None:
+def get_cached(agent_id: str) -> tuple[dict | None, tuple[uuid.UUID, ...]]:
+    """Read the block and its source coordinates together."""
+    with _LOCK:
+        state = _STATES.get(agent_id)
+        if state is None:
+            return None, ()
+        return state.cached_salient, state.cached_source_ids
+
+
+def set_cached(
+    agent_id: str, salient: dict | None, *, source_ids: tuple[uuid.UUID, ...] = (),
+) -> None:
     """Записать новый кэш salient'а. None = инвалидировать."""
-    state = _STATES.get(agent_id)
-    if state is not None:
-        state.cached_salient = salient
+    with _LOCK:
+        state = _STATES.get(agent_id)
+        if state is not None:
+            state.cached_source_ids = source_ids
+            state.cached_salient = salient
 
 
 def reset(agent_id: str) -> None:
@@ -162,9 +178,7 @@ def restore(
         )
         return
     state.window = [list(v) for v in window[-state.window_size:]]
-    state.cached_salient = (
-        dict(cached_salient) if cached_salient is not None else None
-    )
+    set_cached(agent_id, dict(cached_salient) if cached_salient is not None else None)
     state.epoch_id = max(0, int(epoch_id))
 
 

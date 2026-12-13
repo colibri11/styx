@@ -196,6 +196,7 @@ export type AffectObserveTurnResponse = {
 
 export type CognitionPreturnRequest = {
   agent_id: string;
+  require_fresh?: boolean;
   host_key?: string | null;
   parent_host_key?: string | null;
   session_id?: string | null;
@@ -405,7 +406,7 @@ export type CognitionCommitRequest = {
   model?: string | null;
   platform?: string | null;
   execution_provenance?: ExecutionProvenance | null;
-  extra?: Record<string, string>;
+  extra?: Record<string, string | null>;
 };
 
 export type CognitionCommitResponse = {

@@ -43,6 +43,7 @@ MAX_EVIDENCE_REFS = 8
 MAX_RESIDUE_CONTENT = 2400
 MAX_SNAPSHOT_CARRIER = 6000
 MAX_SNAPSHOT_TRACES = 8
+TRACE_USES = ("confirmed", "revised", "rejected", "restored_reason", "conflict")
 MAX_SNAPSHOT_PRESENTED = 4
 MAX_PARENT_CHAIN_DEPTH = 128
 EMBEDDING_DIMENSION = 768
@@ -1325,6 +1326,28 @@ def _terminal_reduction_outcome(
     return _TerminalCausalOutcome(line_version, root_hash, frontier)
 
 
+def _implicit_frontier(
+    cur: psycopg.Cursor, agent_id: str, act_id: uuid.UUID, act: Mapping[str, Any],
+) -> tuple[uuid.UUID, ...] | None:
+    """A physical turn must never inherit work that arrived after its snapshot."""
+    if act["parent_source"] in {"unresolved", "ambiguous", "transcript_root"}:
+        return ()
+    token = act["input_snapshot_token"]
+    if token is None:
+        # Only legacy, host-independent append operations can merge the live line.
+        hosted = act["platform"] in {"hermes", "openclaw"} or act["scope"] == "finalized_channel_output"
+        return () if hosted else None
+    cur.execute(
+        "SELECT response_payload#>'{will_projection,causal_frontier}' AS predecessor_frontier "
+        "FROM cognitive_snapshots WHERE agent_id=%s AND token=%s AND used_by_act_id=%s",
+        (agent_id, token, act_id),
+    )
+    snapshot = cur.fetchone()
+    if snapshot is None:
+        raise ActReductionConflict("act does not own its input snapshot")
+    return _stored_frontier(snapshot)
+
+
 def _resolve_failed_parent_outcome(
     conn: psycopg.Connection,
     *,
@@ -1339,7 +1362,9 @@ def _resolve_failed_parent_outcome(
     path = visited | {act_id}
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            "SELECT status,declared_parent_key,parent_act_id FROM cognitive_acts "
+            "SELECT status,declared_parent_key,parent_act_id,input_snapshot_token,"
+            "metadata->>'platform' AS platform,metadata#>>'{extra,projection_scope}' AS scope,"
+            "metadata#>>'{continuity_resolution,parent_source}' AS parent_source FROM cognitive_acts "
             "WHERE agent_id=%s AND id=%s FOR UPDATE",
             (agent_id, act_id),
         )
@@ -1349,8 +1374,10 @@ def _resolve_failed_parent_outcome(
         declared_key = act["declared_parent_key"]
         if declared_key is None:
             line = load_causal_line_state(conn, agent_id, for_update=True)
+            captured = _implicit_frontier(cur, agent_id, act_id, act)
             return _TerminalCausalOutcome(
-                line.line_version, line.causal_root_hash, line.frontier
+                line.line_version, line.causal_root_hash,
+                captured if captured is not None else line.frontier,
             )
         parent_id = act["parent_act_id"]
         if parent_id is None:
@@ -1541,6 +1568,31 @@ def mark_act_reduction_running(
         )
 
 
+def visible_trace_ids(snapshot: Mapping[str, Any] | None) -> frozenset[str]:
+    """Only traces in the frozen model-facing envelope are evidence candidates."""
+    traces = (snapshot or {}).get("trace_coordinates", [])
+    if not isinstance(traces, list) or len(traces) > MAX_SNAPSHOT_TRACES:
+        raise ActReductionValidationError("invalid snapshot traces")
+    ids = set()
+    for trace in traces:
+        if not isinstance(trace, dict):
+            raise ActReductionValidationError("invalid trace coordinate")
+        mid = str(_as_uuid(trace.get("memory_id"), "memory_id"))
+        if isinstance(trace.get("content"), str) and trace["content"].strip():
+            ids.add(mid)
+    return frozenset(ids)
+
+
+def validate_trace_ref(raw: dict[str, Any], ids: frozenset[str]) -> dict[str, str]:
+    if (set(raw) != {"source", "memory_id", "use"} or raw.get("source") != "trace"
+            or not isinstance(raw.get("use"), str) or raw["use"] not in TRACE_USES):
+        raise ActReductionValidationError("invalid trace use")
+    mid = str(_as_uuid(raw.get("memory_id"), "memory_id"))
+    if mid not in ids:
+        raise ActReductionValidationError("trace was not visible in this act")
+    return {"source": "trace", "memory_id": mid, "use": raw["use"]}
+
+
 def _normalise_evidence_ref(
     raw: Any,
     evidence: Mapping[str, Any],
@@ -1548,6 +1600,8 @@ def _normalise_evidence_ref(
     if not isinstance(raw, dict):
         raise ActReductionValidationError("evidence reference must be an object")
     source = raw.get("source")
+    if source == "trace":
+        return validate_trace_ref(raw, visible_trace_ids(evidence.get("input_snapshot")))
     if source in {"channel_input", "channel_output"}:
         if set(raw) != {"source", "key"}:
             raise ActReductionValidationError("channel evidence accepts only source/key")
@@ -1696,6 +1750,8 @@ def _normalise_residues(
                 f"residue evidence_refs must contain 1..{MAX_EVIDENCE_REFS} items"
             )
         safe_refs = [_normalise_evidence_ref(item, evidence) for item in refs]
+        if all(ref["source"] == "trace" for ref in safe_refs):
+            raise ActReductionValidationError("trace use requires evidence from the current act")
         # Exact duplicates add no provenance and make result hashing ambiguous.
         if len({json.dumps(item, sort_keys=True) for item in safe_refs}) != len(safe_refs):
             raise ActReductionValidationError("residue evidence_refs must be unique")
@@ -1841,6 +1897,67 @@ def _apply_affective_residue(
     )
 
 
+def _retained_frontier(
+    conn: psycopg.Connection, agent_id: str, original: tuple[uuid.UUID, ...],
+) -> tuple[uuid.UUID, ...]:
+    """Resolve historical coordinates under the line lock, without changing old outcomes.
+
+    Follow replacements forward. At a tombstone, follow only the incoming
+    dependency edges closed by that removal. Transformation edges are provenance,
+    not predecessors to resurrect. UNION deduplicates converging paths.
+    """
+    if not original:
+        return ()
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            WITH RECURSIVE path(id) AS (
+                SELECT unnest(%(ids)s::uuid[])
+                UNION
+                SELECT CASE WHEN m.line_status='superseded' THEN m.superseded_by
+                            ELSE e.source_memory_id END
+                  FROM path p JOIN memories m ON m.id=p.id AND m.agent_id=%(owner)s
+                  LEFT JOIN memory_tombstones t ON m.line_status='forgotten'
+                       AND t.agent_id=m.agent_id AND t.memory_id=m.id
+                  LEFT JOIN memory_lineage e ON e.agent_id=t.agent_id AND e.target_memory_id=t.memory_id
+                       AND e.edge_provenance='validated' AND e.valid_to_line_version=t.removed_line_version
+                       AND e.transform IN ('incorporated','retained_rewire')
+                 WHERE m.line_status='superseded' OR e.source_memory_id IS NOT NULL
+            )
+            SELECT p.id,m.line_status,t.memory_id,
+                   CASE WHEN m.line_status='superseded' THEN EXISTS (
+                       SELECT 1 FROM memory_lineage x
+                       JOIN memories replacement ON replacement.id=x.target_memory_id
+                            AND replacement.agent_id=x.agent_id
+                            AND replacement.causal_operation_id=x.operation_id
+                            AND replacement.causal_node_hash=x.target_node_hash
+                       WHERE x.agent_id=m.agent_id AND x.source_memory_id=m.id
+                         AND x.target_memory_id=m.superseded_by
+                         AND x.source_node_hash=m.causal_node_hash
+                         AND x.edge_provenance='validated'
+                         AND x.transform IN ('consolidated','reinterpreted')
+                   ) END
+              FROM path p LEFT JOIN memories m ON m.id=p.id AND m.agent_id=%(owner)s
+                   AND m.line_provenance IN ('validated_act_residue','validated_transform')
+              LEFT JOIN memory_tombstones t ON t.agent_id=m.agent_id AND t.memory_id=m.id
+                   AND t.causal_node_hash=m.causal_node_hash
+            """,
+            {"ids": list(original), "owner": agent_id},
+        )
+        rows = cur.fetchall()
+    retained = set()
+    for mid, status, tombstone, verified_replacement in rows:
+        if status == "active":
+            retained.add(mid)
+        elif not verified_replacement and not (status == "forgotten" and tombstone):
+            raise ActReductionConflict("invalid predecessor history")
+    if len(retained) > MAX_CAUSAL_FRONTIER:
+        raise ActReductionConflict("retained predecessor frontier exceeds bound")
+    if retained == set(original):
+        return original
+    return tuple(sorted(retained))
+
+
 def _declared_parent_frontier(
     conn: psycopg.Connection,
     *,
@@ -1857,7 +1974,9 @@ def _declared_parent_frontier(
     """
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
-            "SELECT declared_parent_key,parent_act_id FROM cognitive_acts "
+            "SELECT declared_parent_key,parent_act_id,input_snapshot_token,"
+            "metadata->>'platform' AS platform,metadata#>>'{extra,projection_scope}' AS scope,"
+            "metadata#>>'{continuity_resolution,parent_source}' AS parent_source FROM cognitive_acts "
             "WHERE agent_id=%s AND id=%s FOR UPDATE",
             (agent_id, act_id),
         )
@@ -1866,7 +1985,7 @@ def _declared_parent_frontier(
             raise ActReductionValidationError("act_id is unknown for this agent")
         declared_parent_key = act["declared_parent_key"]
         if declared_parent_key is None:
-            return None
+            return _implicit_frontier(cur, agent_id, act_id, act)
         parent_act_id = act["parent_act_id"]
         if parent_act_id is None:
             cur.execute(
@@ -2028,7 +2147,7 @@ def apply_act_reduction(
                 )
 
     predecessor_frontier = (
-        declared_parent_frontier
+        _retained_frontier(conn, agent_id, declared_parent_frontier)
         if declared_parent_frontier is not None
         else causal_state.frontier
     )

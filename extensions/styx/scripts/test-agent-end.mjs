@@ -555,6 +555,17 @@ const assembled = await lifecycleEngine.assemble(lifecycleOpts);
 assert.equal(assembled.messages, messages);
 assert.equal(assembled.messages[1].content, messages[1].content);
 assert.equal(assembled.systemPromptAddition, "one-injection");
+for (const compactionDeclined of [false, true]) {
+  const continuation = await lifecycleEngine.assemble({
+    ...lifecycleOpts,
+    budget: {
+      contextWindowTokens: 8192, reserveTokens: 512, promptTokens: 5000,
+      source: "provider_context_usage", compactionDeclined,
+    },
+  });
+  assert.equal(continuation.messages, messages);
+  assert.equal(continuation.systemPromptAddition, undefined);
+}
 assert.equal(lifecycleCalls.filter(([kind]) => kind === "preturn").length, 1);
 assert.equal(
   Object.hasOwn(lifecycleCalls.find(([kind]) => kind === "preturn")[1], "host_key"),
@@ -566,6 +577,7 @@ const durableTurn = {
   admission: {
     logicalTurnId: "logical-turn-1",
     entryId: "user-entry-1",
+    effectiveParentId: "prior-terminal",
     generation: 3,
   },
   terminal: { entryId: "assistant-entry-1", generation: 3 },
@@ -581,6 +593,10 @@ const durableTurn = {
 };
 assert.deepEqual(await lifecycleEngine.commitTurn(durableTurn), { status: "committed" });
 assert.equal(lifecycleCalls.filter(([kind]) => kind === "commit").length, 1);
+assert.equal(
+  lifecycleCalls.find(([kind]) => kind === "commit")[1].extra.admission_parent_id,
+  "prior-terminal",
+);
 assert.equal(lifecycleCalls.filter(([kind]) => kind === "ingest").length, 0);
 assert.equal(
   lifecycleCalls.find(([kind]) => kind === "commit")[1].snapshot_policy,

@@ -24,12 +24,15 @@ from styx.storage.act_reduction import (
     ActReductionDependencyPending,
     ActReductionError,
     DEFAULT_REDUCER_VERSION,
+    TRACE_USES,
     apply_act_reduction,
     load_act_reduction_input,
     mark_act_reduction_retryable,
     mark_act_reduction_running,
     mark_act_reduction_terminal_failure,
     reduction_input_hash,
+    validate_trace_ref,
+    visible_trace_ids,
 )
 from styx.storage.cognition import redact_journal_json, redact_journal_text
 from styx.workers.runtime import Handler, HandlerContext, HandlerResult, LlmTask
@@ -65,7 +68,7 @@ ALLOWED_CAUSAL_ROLES = frozenset({
     "affective_coordinate",
 })
 ALLOWED_EVIDENCE_SOURCES = frozenset({
-    "channel_input", "channel_output", "action", "observation"
+    "channel_input", "channel_output", "action", "observation", "trace"
 })
 OBSERVATION_FIELDS = frozenset({
     "observation_id", "observation_status", "source_id", "source_stream",
@@ -105,7 +108,9 @@ SYSTEM_PROMPT = """Ты выполняешь техническую редукц
       "evidence_refs": [
         {"source": "channel_input|channel_output", "key": <top-level key>} |
         {"source": "action", "ordinal": <integer>} |
-        {"source": "observation", "observation_id": <observation_id>}
+        {"source": "observation", "observation_id": <observation_id>} |
+        {"source": "trace", "memory_id": <trace_coordinates.memory_id>,
+         "use": "confirmed|revised|rejected|restored_reason|conflict"}
       ]
     }
   ]
@@ -115,7 +120,10 @@ SYSTEM_PROMPT = """Ты выполняешь техническую редукц
 reason и residues=[]. Иначе no_residue=false, reason=null и 1..4 residues.
 Не создавай факты из ответа канала, не пересказывай диалог и не приписывай
 системе чувства, убеждения или намерения, не подтверждённые координатами акта.
-Каждый residue обязан ссылаться только на переданные channel/action/observation.
+Каждый residue требует свидетельства текущего акта из channel/action/observation.
+Ссылку trace добавляй только при наблюдаемом подтверждении, пересмотре, отказе,
+восстановлении причины или конфликте с предъявленным воспоминанием.
+Сам показ следа не означает его использования и не требует нового остатка.
 Поле affect обязательно только для causal_role=affective_coordinate и запрещено
 для остальных ролей. Оно описывает лишь evidence-bound координату/изменение,
 не отдельную сущность и не самостоятельный второй источник состояния. Его
@@ -133,6 +141,7 @@ class ActCoordinates:
     channel_output_keys: frozenset[str]
     action_ordinals: frozenset[int]
     observation_ids: frozenset[str]
+    trace_ids: frozenset[str] = frozenset()
 
 
 def _act_residue_json_schema(coordinates: ActCoordinates) -> dict[str, Any]:
@@ -175,6 +184,18 @@ def _act_residue_json_schema(coordinates: ActCoordinates) -> dict[str, Any]:
             "properties": {
                 "source": {"const": "observation"},
                 "observation_id": {"enum": sorted(coordinates.observation_ids)},
+            },
+        })
+
+    if evidence_variants and coordinates.trace_ids:
+        evidence_variants.append({
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["source", "memory_id", "use"],
+            "properties": {
+                "source": {"const": "trace"},
+                "memory_id": {"enum": sorted(coordinates.trace_ids)},
+                "use": {"enum": list(TRACE_USES)},
             },
         })
 
@@ -638,6 +659,7 @@ def _project_input(
         channel_output_keys=channel_output_keys,
         action_ordinals=frozenset(item["ordinal"] for item in events),
         observation_ids=frozenset(item["observation_id"] for item in observations),
+        trace_ids=visible_trace_ids(input_snapshot),
     )
 
 
@@ -663,6 +685,8 @@ def _validate_evidence_ref(raw: Any, coordinates: ActCoordinates) -> dict[str, A
     source = raw.get("source")
     if source not in ALLOWED_EVIDENCE_SOURCES:
         raise ValueError("evidence_ref.source вне controlled vocabulary")
+    if source == "trace":
+        return validate_trace_ref(raw, coordinates.trace_ids)
     if source in {"channel_input", "channel_output"}:
         if set(raw) != {"source", "key"} or not isinstance(raw.get("key"), str):
             raise ValueError("channel evidence_ref допускает только source,key")
@@ -775,6 +799,8 @@ def _validate_response(
             if ref_key not in seen_refs:
                 seen_refs.add(ref_key)
                 refs.append(ref)
+        if all(ref["source"] == "trace" for ref in refs):
+            raise ValueError("trace use requires evidence from the current act")
         residue = {
             "kind": kind,
             "causal_role": causal_role,

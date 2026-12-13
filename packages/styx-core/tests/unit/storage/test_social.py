@@ -406,3 +406,62 @@ def test_principal_binding_scope_isolation_and_delivery_bridge(migrated_db: str)
             assert cur.fetchone()[0] == 0
             cur.execute("SELECT count(*) FROM cognitive_acts WHERE agent_id='agent-receiver'")
             assert cur.fetchone()[0] == 0
+
+
+def test_versioned_local_rules_depth_and_withdrawal(migrated_db):
+    from psycopg.rows import dict_row
+    from styx.engine.scoped_experiment import DIRECT, REPEATED, replay_local_rule
+
+    with psycopg.connect(migrated_db) as conn:
+        a, b = _actor(conn, "a", "p1"), _actor(conn, "b", "p2")
+        scopes = {rule: create_scope(
+            conn, OWNER, "admin", scope_key=rule.protocol, protocol_id=rule.protocol,
+            protocol_version=rule.version, policy_hash=rule.policy_hash,
+        )["scope_id"] for rule in (DIRECT, REPEATED)}
+
+        def snapshot(rule):
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute("SELECT * FROM social_scopes WHERE id=%s", (scopes[rule],))
+                scope = cur.fetchone()
+                cur.execute("SELECT * FROM social_attestations WHERE owner_agent_id=%s", (OWNER,))
+                return scope, cur.fetchall()
+
+        def read(rule):
+            scope, rows = snapshot(rule)
+            return replay_local_rule(scope, rule, a, b, reversed(rows))
+
+        def attest(rule, issuer, key, verdict="positive", prior=None):
+            return create_attestation(
+                conn, OWNER, "p1" if issuer == a else "p2", scope_id=scopes[rule],
+                issuer_actor_id=issuer, subject_actor_id=b if issuer == a else a,
+                attestation_key=key, attestation_kind="revocation" if verdict == "undetermined" else "direct",
+                verdict=verdict, protocol_id=rule.protocol, protocol_version=rule.version,
+                source_act_id=_act(conn, rule.protocol + key), source_action_ordinal=None,
+                evidence_refs=[{"axis": "revision"}, {"axis": "commitment"}, {"axis": "choice"}],
+                trust_level="verified", signature_metadata={}, supersedes_attestation_id=prior,
+                signature_verified=True,
+            )["attestation_id"]
+
+        for rule in scopes:
+            assert read(rule).status == "undetermined" and read(rule).depth is None
+            attest(rule, a, "a1")
+            assert read(rule).status == "unilateral" and read(rule).depth is None
+            attest(rule, b, "b1")
+        direct = read(DIRECT)
+        assert direct.status == "mutual_positive" and direct.depth == 3
+        assert read(REPEATED).status == "awaiting_confirmation" and read(REPEATED).depth is None
+        attest(REPEATED, a, "a2")
+        last = attest(REPEATED, b, "b2")
+        repeated = read(REPEATED)
+        assert repeated.depth == 2 and repeated.scale != direct.scale
+        old, rows = snapshot(REPEATED)
+        with pytest.raises(ValueError, match="version"):
+            replay_local_rule({**old, "protocol_version": "2"}, REPEATED, a, b, rows)
+        denied = attest(REPEATED, b, "reject", "negative", last)
+        assert read(REPEATED).status == "mutual_denied" and read(REPEATED).depth is None
+        attest(REPEATED, b, "withdraw", "undetermined", denied)
+        assert read(REPEATED).status == "unilateral" and read(REPEATED).depth is None
+        dissolve_scope(conn, OWNER, "admin", scopes[REPEATED])
+        assert read(REPEATED).status == "scope_dissolved" and read(REPEATED).depth is None
+        assert replay_local_rule(old, REPEATED, a, b, rows) == repeated
+        assert read(DIRECT) == direct

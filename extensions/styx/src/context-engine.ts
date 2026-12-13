@@ -35,8 +35,8 @@
 // память; это техническая граница tenancy, не утверждение о личности.
 //
 // OpenClaw 2026.12.5 принимает durable turn через ContextEngine.commitTurn.
-// assemble создаёт session-fenced cognitive snapshot; commitTurn атомарно
-// связывает его с принятым logical turn и допускает restart-safe retries.
+// У assemble нет advancementKey. Ядро помечает связь по сессии как
+// предположительную и не занимает снимок при пересечении аренд.
 
 import { buildMemorySystemPromptAddition } from "openclaw/plugin-sdk/core";
 import {
@@ -77,7 +77,7 @@ const OPENCLAW_EXECUTION_PROVENANCE = {
   model_revision: null,
   endpoint_id: "openclaw-default",
   adapter: "styx-openclaw",
-  adapter_version: "0.8.1",
+  adapter_version: "0.8.2",
   protocol: "unknown" as const,
   sampling_hash: null,
   toolset_hash: null,
@@ -268,7 +268,7 @@ export function createStyxContextEngine(params: StyxContextEngineParams) {
     info: {
       id: "styx",
       name: "Styx",
-      version: "0.8.1",
+      version: "0.8.2",
       ownsCompaction,
       acceptedHostParams: ["sessionTarget", "runtimeSettings", "runtimeContext"],
       transcriptSemantics: {
@@ -311,6 +311,15 @@ export function createStyxContextEngine(params: StyxContextEngineParams) {
         ? (opts["messages"] as Array<Record<string, unknown>>)
         : [];
       const styxMessages = extractMessages(opts);
+      // OpenClaw supplies budget only for mid-turn tool-loop assembly.
+      // It reuses the original system prompt and consumes only messages here.
+      // A new preturn would lease observations the model will never receive.
+      if (opts["budget"] != null) {
+        return {
+          messages: rawMessages,
+          estimatedTokens: roughTokenEstimate(styxMessages),
+        };
+      }
       const openclawAgentId = deriveOpenclawAgentId(opts, ctx);
       const sessionId = normalizeIdentifier(extractSessionId(opts), 256);
 
@@ -477,6 +486,10 @@ export function createStyxContextEngine(params: StyxContextEngineParams) {
           logical_turn_id: bounded(admission["logicalTurnId"], 256),
           admission_entry_id: bounded(admission["entryId"], 256),
           admission_generation: bounded(admission["generation"], 64),
+          ...(admission["effectiveParentId"] === null ||
+              typeof admission["effectiveParentId"] === "string" ? {
+            admission_parent_id: admission["effectiveParentId"],
+          } : {}),
           terminal_entry_id: bounded(terminal["entryId"], 256),
           terminal_generation: bounded(terminal["generation"], 64),
         },

@@ -1,7 +1,7 @@
 # styx-hermes
 
-Версия пакета: **1.8.3**, совместно с `styx-core 1.8.1`.
-Репозиторный релиз: [`v1.0.21`](https://github.com/colibri11/styx/releases/tag/v1.0.21).
+Версия пакета: **1.8.4**, совместно с `styx-core 1.9.0`.
+Репозиторный релиз: [`v1.0.22`](https://github.com/colibri11/styx/releases/tag/v1.0.22).
 Адаптер проверен с Hermes Agent **v1.0.3**; при смене host-версии нужен
 повторный drift-check.
 

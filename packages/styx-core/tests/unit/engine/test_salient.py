@@ -19,7 +19,8 @@ from styx.storage.recall_config import DEFAULT_RECALL_CONFIG
 
 
 class _StubQueries:
-    pass
+    def recallable_ids(self, ids):
+        return set(ids)
 
 
 class _StubEmbed:

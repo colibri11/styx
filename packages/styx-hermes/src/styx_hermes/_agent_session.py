@@ -29,6 +29,7 @@ class _ProfileState:
     turn_keys: dict[str, str] = field(default_factory=dict)
     turn_content_keys: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     preturn_by_act: OrderedDict = field(default_factory=OrderedDict)
+    preturn_parents: OrderedDict = field(default_factory=OrderedDict)
     act_coordinates: OrderedDict = field(default_factory=OrderedDict)
     last_act_keys: OrderedDict = field(default_factory=OrderedDict)
     committed_act_keys: OrderedDict = field(default_factory=OrderedDict)
@@ -54,6 +55,9 @@ def _prune_act_state(state: _ProfileState, now: float | None = None) -> None:
     for key, (_snapshot, touched_at) in list(state.preturn_by_act.items()):
         if current - touched_at > _SNAPSHOT_TTL_S:
             state.preturn_by_act.pop(key, None)
+    for key, (_, touched_at) in list(state.preturn_parents.items()):
+        if current - touched_at > _STATE_TTL_S:
+            state.preturn_parents.pop(key, None)
     for key, (_parent, _snapshot, touched_at) in list(state.act_coordinates.items()):
         if current - touched_at > _STATE_TTL_S:
             state.act_coordinates.pop(key, None)
@@ -65,6 +69,7 @@ def _prune_act_state(state: _ProfileState, now: float | None = None) -> None:
             state.committed_act_keys.pop(key, None)
     for mapping in (
         state.preturn_by_act,
+        state.preturn_parents,
         state.act_coordinates,
         state.last_act_keys,
         state.committed_act_keys,
@@ -174,8 +179,8 @@ def remember_preturn_snapshot(
 def predecessor_act_key(session_id: str, act_key: str | None = None) -> str | None:
     """Return the physical predecessor known before the current act is declared.
 
-    A retry whose coordinates were already declared keeps its original parent;
-    otherwise the latest declared act of the session is the predecessor.
+    Freeze the parent before HTTP. Sibling turns may commit while the
+    preturn request is in flight, or before the post hook runs.
     """
     with _LOCK:
         state = _state()
@@ -186,8 +191,15 @@ def predecessor_act_key(session_id: str, act_key: str | None = None) -> str | No
             existing = state.act_coordinates.get((session, act_key))
             if existing is not None:
                 return existing[0]
+            pending = state.preturn_parents.get((session, act_key))
+            if pending is not None:
+                return pending[0]
         latest = state.last_act_keys.get(session)
-        return latest[0] if latest is not None else None
+        parent = latest[0] if latest is not None else None
+        if act_key:
+            state.preturn_parents[(session, act_key)] = (parent, now)
+            _prune_act_state(state, now)
+        return parent
 
 
 def declare_act(session_id: str, act_key: str) -> tuple[str | None, str | None]:
@@ -208,7 +220,7 @@ def declare_act(session_id: str, act_key: str) -> tuple[str | None, str | None]:
             parent, snapshot, _ = existing
             state.act_coordinates[coordinate] = (parent, snapshot, now)
             return parent, snapshot
-        parent_entry = state.last_act_keys.get(session)
+        parent_entry = state.preturn_parents.pop(coordinate, state.last_act_keys.get(session))
         parent = parent_entry[0] if parent_entry is not None else None
         snapshot_entry = state.preturn_by_act.pop(coordinate, None)
         snapshot = snapshot_entry[0] if snapshot_entry is not None else None

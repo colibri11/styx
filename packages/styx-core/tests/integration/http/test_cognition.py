@@ -7,19 +7,22 @@ from dataclasses import replace
 
 import psycopg
 import pytest
-from fastapi.testclient import TestClient
 
 import styx.storage.act_reduction as act_reduction
-from styx.config import StyxConfig
+from styx.engine import focus_tracker, hot_tier
+from styx.engine.salient import build_salient_block
+from styx.engine.salient_bridge import SalientHandle
+from styx.storage.recall_config import DEFAULT_RECALL_CONFIG
 from styx.http import registry
-from styx.http.app import create_app
-from styx.storage import migrate
+from styx.storage.causal_graph import apply_causal_forgetting, apply_causal_transform
+from styx.storage.queries import AgentScopedQueries
 from styx.storage.act_reduction import (
     apply_act_reduction,
     load_act_reduction_input,
     mark_act_reduction_running,
-    reduction_input_hash,
 )
+
+from styx_cognition_fixture import _Embedding, _FailingEmbedding, _reduction_input_hash, stack  # noqa: F401
 
 
 pytestmark = pytest.mark.skipif(
@@ -28,46 +31,138 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-class _Embedding:
-    def embed(self, text: str) -> list[float]:
-        del text
-        return [1.0, *([0.0] * 767)]
+@pytest.mark.parametrize("operation", ["forget", "reinterpret", "consolidate"])
+def test_new_preturn_uses_retained_graph_after_operation(stack, operation):
+    client, dsn = stack
+    agent = f"retained-{uuid.uuid4()}"
+    vector = _Embedding().embed("decision")
 
+    def bootstrap(owner):
+        assert client.post("/context/bootstrap", json={"agent_id": owner}).is_success
+        registry.get(owner).core._embedding = _Embedding()
 
-class _FailingEmbedding:
-    def embed(self, text: str) -> list[float]:
-        del text
-        raise RuntimeError("embed unavailable")
+    def seed(owner, label):
+        response = client.post("/cognition/commit", json={
+            "agent_id": owner, "host_key": label, "user_message": "choose",
+            # The original dialogue is archived separately from the reduced trace.
+            "assistant_response": "choice recorded",
+        })
+        assert response.is_success, response.text
+        act = response.json()["act_id"]
+        with psycopg.connect(dsn) as conn:
+            result = apply_act_reduction(
+                conn, owner, act, reducer_version="act_residue_v1",
+                input_hash=_reduction_input_hash(conn, owner, act),
+                residues=[{
+                    "kind": "decision", "causal_role": "choice", "content": label,
+                    "embedding": vector, "confidence": 0.9,
+                    "evidence_refs": [{"source": "channel_output", "key": "assistant_response"}],
+                }],
+            )
+            return result.memory_ids[0]
 
+    def read(key):
+        response = client.post("/cognition/preturn", json={
+            "agent_id": agent, "host_key": key, "messages": [], "query": "decision",
+        })
+        assert response.is_success, response.text
+        return response.json()
 
-def _reduction_input_hash(conn, agent_id: str, act_id: str) -> str:
-    evidence = load_act_reduction_input(conn, agent_id, act_id)
-    assert evidence is not None
-    return reduction_input_hash(evidence)
+    bootstrap(agent)
+    bootstrap(agent + "-other")
+    foreign = seed(agent + "-other", "foreign-marker")
+    a, b, c = [seed(agent, label) for label in ("first-marker", "old-marker", "last-marker")]
+    old = read("before")
+    assert "old-marker" in old["system_prompt_addition"]
+    assert str(b) in {row["memory_id"] for row in old["reconstruction"]["traces"]}
+    expected = {c}
+    with psycopg.connect(dsn) as conn:
+        previous = AgentScopedQueries(conn, agent).search_similar(
+            query_vector=vector, limit=10, include_embedding=True,
+        )
+        assert b in {hit.id for hit in previous}
+        if operation == "forget":
+            apply_causal_forgetting(conn, agent, operation_key="forget-b",
+                                    memory_ids=[b], reason_code="bounded_relevance_v1")
+            assert conn.execute(
+                "SELECT 1 FROM memory_lineage WHERE source_memory_id=%s "
+                "AND target_memory_id=%s AND valid_to_line_version IS NULL", (a, c),
+            ).fetchone()
+        else:
+            result = apply_causal_transform(
+                conn, agent, operation_key="replace-b", operation_kind=operation,
+                source_memory_ids=[a, b] if operation == "consolidate" else [b],
+                content="new-marker", embedding=vector, kind="decision", visibility="shared",
+            )
+            expected.update(result.target_memory_ids)
+        if operation != "consolidate":
+            expected.add(a)
 
-
-@pytest.fixture
-def stack(clean_db: str, monkeypatch):
-    migrate.run(clean_db)
-    monkeypatch.setenv("STYX_DATABASE_URL", clean_db)
-    monkeypatch.setenv("STYX_SENTIMENT_ENABLED", "false")
-    monkeypatch.setenv("STYX_AFFECTIVE_TRANSITION_ENABLED", "false")
-    monkeypatch.setenv("STYX_WORKING_SET_PERSISTENCE_ENABLED", "false")
-    monkeypatch.setenv("STYX_COGNITION_REDUCTION_WAIT_S", "0.01")
-    config = StyxConfig(
-        database_url=clean_db,
-        sentiment_enabled=False,
-        affective_transition_enabled=False,
-        working_set_persistence_enabled=False,
-        cognition_reduction_wait_s=0.01,
-    )
+    assert read("before") == old
+    registry.get(agent).core.shutdown()
+    registry.get(agent + "-other").core.shutdown()
     registry.reset_all()
-    client = TestClient(create_app(config))
-    yield client, clean_db
-    for agent_id in registry.all_agent_ids():
-        session = registry.get(agent_id)
-        session.core.shutdown()
-    registry.reset_all()
+    bootstrap(agent)
+    fresh = read("after")
+    assert {uuid.UUID(r["memory_id"]) for r in fresh["reconstruction"]["traces"]} == expected
+    for text in (fresh["will_projection"]["carrier_text"], fresh["system_prompt_addition"]):
+        assert "old-marker" not in text and "foreign-marker" not in text
+        assert "last-marker" in text
+        if operation != "forget":
+            assert "new-marker" in text
+    with psycopg.connect(dsn) as conn:
+        queries = AgentScopedQueries(conn, agent)
+        assert {r.id for r in queries.search_similar(query_vector=vector, limit=10)} == expected
+        assert "old-marker" not in {
+            r["content"] for r in queries.select_recent_memories_for_consolidation()
+        }
+        assert conn.execute("SELECT content FROM memories WHERE id=%s", (b,)).fetchone() == ("old-marker",)
+        # Simulate a different process that cached B before the graph changed.
+        hot_tier.configure(agent)
+        hot_tier.put_many(agent, previous)
+        focus_tracker.configure(agent)
+        focus_tracker.observe(agent, vector)
+        stale = {"role": "user", "content": "old-marker"}
+        focus_tracker.set_cached(agent, stale, source_ids=(b,))
+        handle = SalientHandle(queries, _Embedding(), DEFAULT_RECALL_CONFIG, 2, 1, agent)
+        messages = [{"role": "user", "content": "decision"}]
+        for restored in (False, True):
+            if restored:
+                focus_tracker.restore(agent, [vector], stale, 0)
+            block = build_salient_block(messages, handle)
+            assert block and "old-marker" not in block["content"]
+            assert b not in {entry.id for entry in hot_tier.snapshot(agent)}
+
+    committed = client.post("/cognition/commit", json={
+        "agent_id": agent, "host_key": "after", "snapshot_token": fresh["snapshot_token"],
+        "user_message": "review", "assistant_response": "last-marker revised",
+    })
+    assert committed.is_success, committed.text
+    act = committed.json()["act_id"]
+    with psycopg.connect(dsn) as conn:
+        digest = _reduction_input_hash(conn, agent, act)
+        channel = {"source": "channel_output", "key": "assistant_response"}
+
+        def revise(mid):
+            return apply_act_reduction(
+                conn, agent, act, reducer_version="act_residue_v1", input_hash=digest,
+                residues=[{
+                    "kind": "decision", "causal_role": "updated_belief", "confidence": 0.9,
+                    "content": "revised decision", "evidence_refs": [
+                        channel, {"source": "trace", "memory_id": str(mid), "use": "revised"},
+                    ],
+                }],
+            )
+
+        for excluded in (b, foreign):
+            with pytest.raises(act_reduction.ActReductionValidationError, match="not visible"):
+                revise(excluded)
+        result = revise(c)
+        assert revise(c).duplicate
+        refs = conn.execute(
+            "SELECT residue_evidence FROM memories WHERE id=%s", (result.memory_ids[0],),
+        ).fetchone()[0]
+        assert refs == [channel, {"source": "trace", "memory_id": str(c), "use": "revised"}]
 
 
 def test_explicit_parent_wait_reports_stale_then_fresh_after_reduction(stack) -> None:
@@ -106,6 +201,15 @@ def test_explicit_parent_wait_reports_stale_then_fresh_after_reduction(stack) ->
     assert pending_freshness["reduction_status"] == "pending"
     assert pending_freshness["timed_out"] is True
     assert pending_freshness["waited_ms"] >= 1
+    strict = dict(agent_id=agent, host_key="strict", parent_host_key="parent-turn",
+                  messages=[], require_fresh=True)
+    deferred = client.post("/cognition/preturn", json=strict)
+    assert deferred.status_code == 503 and deferred.headers["Retry-After"] == "1"
+    assert deferred.json()["detail"] == {"reduction_status": "pending", "retryable": True}
+    with psycopg.connect(dsn) as conn:
+        assert not conn.execute(
+            "SELECT 1 FROM cognitive_snapshots WHERE agent_id=%s AND host_key='strict'", (agent,),
+        ).fetchone()
 
     with psycopg.connect(dsn) as conn, conn.transaction():
         input_hash = _reduction_input_hash(conn, agent, reduction["act_id"])
@@ -152,6 +256,13 @@ def test_explicit_parent_wait_reports_stale_then_fresh_after_reduction(stack) ->
     assert ready_freshness["predecessor_output_line_version"] == applied.line_version
     assert ready_freshness["predecessor_causal_root_hash"] == applied.causal_root_hash
     assert ready.json()["will_projection"]["causal_root_hash"] == applied.causal_root_hash
+    retry = client.post("/cognition/preturn", json=strict)
+    assert retry.is_success and retry.json()["continuity_freshness"]["fresh"]
+    assert retry.json()["will_projection"]["diagnostics"]["carrier_in_prompt"]
+    assert client.post("/cognition/preturn", json=strict).json() == retry.json()
+    assert client.post("/cognition/preturn", json={
+        **strict, "host_key": "child-pending", "require_fresh": False,
+    }).json() == pending.json()
 
 
 def test_preturn_rechecks_freshness_under_snapshot_line_lock(
@@ -676,6 +787,64 @@ def test_same_host_session_is_namespaced_per_agent(stack) -> None:
         assert cur.fetchone()[0] == 2
 
 
+@pytest.mark.parametrize("order", ["bc", "cb"])
+def test_openclaw_concurrent_turns_follow_transcript_without_guessing_snapshot(stack, order):
+    client, dsn = stack
+    agent = f"branches-{uuid.uuid4()}"
+    session = str(uuid.uuid4())
+    scope = {"agent_id": agent, "session_id": session}
+    assert client.post("/context/bootstrap", json=scope).is_success
+    registry.get(agent).core._embedding = _Embedding()
+
+    def commit(key, parent, generation="g1"):
+        result = client.post("/cognition/commit", json={
+            **scope, "host_key": key, "snapshot_policy": "latest_session",
+            "parent_policy": "latest_session", "platform": "openclaw",
+            "user_message": key, "assistant_response": "done",
+            "extra": {
+                "projection_scope": "accepted_durable_turn",
+                "admission_generation": generation, "admission_parent_id": parent,
+                "terminal_generation": generation, "terminal_entry_id": "entry-" + key,
+            },
+        })
+        assert result.is_success, result.text
+        return result.json()
+
+    root = commit("a", None)
+    for key in order:
+        assert client.post("/cognition/preturn", json={
+            **scope, "messages": [{"role": "user", "content": key}], "query": key,
+        }).is_success
+    if order == "cb":
+        # C assembled before B. Expiring C cannot make B's envelope safe for C.
+        with psycopg.connect(dsn) as conn:
+            conn.execute(
+                "UPDATE cognitive_snapshots SET lease_expires_at=clock_timestamp() "
+                "WHERE agent_id=%s AND response_payload#>>'{messages,0,content}'='c'", (agent,),
+            )
+    for key in order:
+        commit(key, "entry-a")
+    assert commit(order[0], "entry-a")["duplicate"]
+    commit("d", "entry-a", "g2")
+    with psycopg.connect(dsn) as conn:
+        rows = conn.execute(
+            "SELECT host_key,parent_act_id,input_snapshot_token,metadata->'continuity_resolution' "
+            "FROM cognitive_acts WHERE agent_id=%s AND host_key<>'a' ORDER BY host_key",
+            (agent,),
+        ).fetchall()
+        assert len(rows) == 3
+        for key, parent, token, audit in rows:
+            assert token is None and audit["snapshot_source"] == "ambiguous"
+            if key == "d":
+                assert parent is None and audit["parent_source"] == "unresolved"
+            else:
+                assert str(parent) == root["act_id"] and audit["parent_source"] == "transcript"
+        assert conn.execute(
+            "SELECT count(*) FROM cognitive_snapshots WHERE agent_id=%s AND used_by_act_id IS NULL",
+            (agent,),
+        ).fetchone() == (2,)
+
+
 def test_openclaw_unkeyed_preturn_replays_and_commit_claims_same_session(stack) -> None:
     client, dsn = stack
     agent = f"wave37-openclaw-{uuid.uuid4()}"
@@ -966,3 +1135,151 @@ def test_observation_http_backpressure_is_explicit(stack) -> None:
         "pending_count": 1,
         "retry_after_s": 5,
     }
+
+
+@pytest.mark.parametrize("delay", [0.05, 0.65, None])
+def test_default_wait_and_strict_retry_without_new_residue(stack, delay):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    client, dsn = stack
+    agent = f"latency-{uuid.uuid4()}"
+    assert client.post("/context/bootstrap", json={"agent_id": agent}).is_success
+    core = registry.get(agent).core
+    core._config = replace(core._config, cognition_reduction_wait_s=0.35)
+    first = client.post("/cognition/preturn", json={
+        "agent_id": agent, "messages": [], "host_key": "initial", "require_fresh": True,
+    }).json()
+    assert first["continuity_freshness"]["fresh"]
+    parent = client.post("/cognition/commit", json={
+        "agent_id": agent, "host_key": "initial", "snapshot_token": first["snapshot_token"],
+        "user_message": "check", "assistant_response": "no change",
+    }).json()
+    child = dict(agent_id=agent, messages=[], host_key="next", parent_host_key="initial",
+                 require_fresh=True)
+
+    def finish():
+        with psycopg.connect(dsn) as conn:
+            act = parent["act_id"]
+            args = dict(reducer_version="act_residue_v1", task_id=parent["reduction_task_id"],
+                        input_hash=_reduction_input_hash(conn, agent, act))
+            if delay is None:
+                act_reduction.mark_act_reduction_terminal_failure(
+                    conn, agent, act, error_code="model_error", **args)
+            else:
+                time.sleep(delay)
+                assert apply_act_reduction(conn, agent, act, residues=[], **args).status == "no_residue"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(finish)
+        result = client.post("/cognition/preturn", json=child)
+        task.result()
+    if delay is None:
+        assert result.status_code == 409
+        assert result.json()["detail"] == {"reduction_status": "terminal_failure", "retryable": False}
+        return
+    if delay > 0.35:
+        assert result.status_code == 503
+        result = client.post("/cognition/preturn", json=child)
+    assert result.is_success, result.text
+    assert result.json()["continuity_freshness"]["reduction_status"] == "no_residue"
+    assert result.json()["line_version"] == first["line_version"]
+
+
+def test_old_openclaw_outbox_replay_does_not_reparent_or_consume_next_snapshot(stack):
+    client, dsn = stack
+    scope = {"agent_id": str(uuid.uuid4()), "session_id": str(uuid.uuid4())}
+    assert client.post("/context/bootstrap", json=scope).is_success
+    extra = dict(projection_scope="accepted_durable_turn", admission_generation="1")
+    request = dict(**scope, platform="openclaw", host_key="old", user_message="question",
+                   snapshot_policy="latest_session", parent_policy="latest_session", extra=extra)
+    original = client.post("/cognition/commit", json=request).json()
+    snapshot = client.post("/cognition/preturn", json={**scope, "messages": []}).json()
+    request["extra"] = {**extra, "admission_parent_id": "entry"}
+    retried = client.post("/cognition/commit", json=request).json()
+    assert retried["duplicate"] and retried["act_id"] == original["act_id"]
+    assert client.post("/cognition/commit", json={**request, "user_message": "different"}).status_code == 409
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT used_by_act_id FROM cognitive_snapshots WHERE token=%s",
+                            (snapshot["snapshot_token"],)).fetchone() == (None,)
+
+
+def test_explicit_snapshot_cannot_cross_agent_session_or_act(stack):
+    client, dsn = stack
+    agent, other, session = (str(uuid.uuid4()) for _ in range(3))
+    for owner in (agent, other):
+        assert client.post("/context/bootstrap", json={"agent_id": owner}).is_success
+    request = dict(agent_id=agent, session_id=session, host_key="original")
+    snapshot = client.post("/cognition/preturn", json={**request, "messages": []}).json()
+    request.update(snapshot_token=snapshot["snapshot_token"], user_message="review")
+    for changed in (dict(agent_id=other), dict(session_id=str(uuid.uuid4())), dict(host_key="other")):
+        assert client.post("/cognition/commit", json={**request, **changed}).status_code == 409
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT used_by_act_id FROM cognitive_snapshots WHERE token=%s",
+                            (request["snapshot_token"],)).fetchone() == (None,)
+    assert client.post("/cognition/commit", json=request).is_success
+
+
+@pytest.mark.parametrize("same_prompt", [False, True])
+def test_openclaw_late_commit_cannot_consume_only_newer_turn(stack, same_prompt):
+    client, dsn = stack
+    scope = dict(agent_id=str(uuid.uuid4()), session_id=str(uuid.uuid4()), platform="openclaw")
+    assert client.post("/context/bootstrap", json=scope).is_success
+
+    def assemble(text):
+        request = dict(**scope, messages=[], query=text)
+        response = client.post("/cognition/preturn", json=request)
+        assert response.is_success, response.text
+        assert client.post("/cognition/preturn", json=request).json() == response.json()
+        return response.json()["snapshot_token"]
+
+    def commit(text, key):
+        response = client.post("/cognition/commit", json={
+            **scope, "host_key": key, "snapshot_policy": "latest_session",
+            "parent_policy": "latest_session", "user_message": text, "assistant_response": "ok",
+        })
+        assert response.is_success, response.text
+        return response.json()["act_id"]
+
+    old = assemble("earlier")
+    with psycopg.connect(dsn) as conn:
+        conn.execute("UPDATE cognitive_snapshots SET lease_expires_at=clock_timestamp() WHERE token=%s",
+                     (old,))
+    second = "earlier" if same_prompt else "later"
+    new = assemble(second)
+    late_act = commit("earlier", "first")
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute(
+            "SELECT input_snapshot_token,metadata#>>'{continuity_resolution,snapshot_source}' "
+            "FROM cognitive_acts WHERE id=%s", (late_act,),
+        ).fetchone() == (None, "ambiguous" if same_prompt else "prompt_mismatch")
+        assert conn.execute("SELECT used_by_act_id FROM cognitive_snapshots WHERE token=%s",
+                            (new,)).fetchone() == (None,)
+    actual = commit(second, "second")
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT input_snapshot_token FROM cognitive_acts WHERE id=%s",
+                            (actual,)).fetchone() == (None if same_prompt else new,)
+
+
+def test_cancelled_generation_releases_dependent_turn_without_new_decision(stack):
+    client, dsn = stack
+    scope = dict(agent_id=str(uuid.uuid4()), session_id=str(uuid.uuid4()))
+    assert client.post("/context/bootstrap", json=scope).is_success
+    initial = client.post("/cognition/preturn", json={
+        **scope, "host_key": "cancelled", "messages": [], "platform": "hermes",
+    }).json()
+    request = dict(**scope, host_key="cancelled", snapshot_token=initial["snapshot_token"],
+                   platform="hermes", status="failed", user_message="interrupted")
+    cancelled = client.post("/cognition/commit", json=request)
+    assert cancelled.is_success, cancelled.text
+    assert client.post("/cognition/commit", json=request).json()["duplicate"]
+    next_turn = client.post("/cognition/preturn", json={
+        **scope, "host_key": "next", "parent_host_key": "cancelled",
+        "require_fresh": True, "messages": [],
+    })
+    assert next_turn.is_success, next_turn.text
+    assert next_turn.json()["continuity_freshness"]["reduction_status"] == "no_residue"
+    assert next_turn.json()["line_version"] == initial["line_version"]
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT task_id,residue_count FROM cognitive_act_reductions WHERE act_id=%s",
+                            (cancelled.json()["act_id"],)).fetchone() == (None, 0)

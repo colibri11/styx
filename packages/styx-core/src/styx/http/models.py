@@ -276,6 +276,7 @@ class CognitionPreturnRequest(BaseModel):
     query: str | None = Field(default=None, max_length=20_000)
     token_budget: int | None = Field(default=None, ge=256, le=1_000_000)
     prompt_max_chars: int | None = Field(default=None, ge=1, le=16_000)
+    require_fresh: bool = False
     model: str | None = Field(default=None, max_length=512)
     platform: str | None = Field(default=None, max_length=64)
     planned_execution_provenance: dict[str, Any] | None = None

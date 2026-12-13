@@ -74,6 +74,27 @@ def test_pre_llm_hook_injects_canonical_envelope_and_remembers_fence() -> None:
     assert snapshot == "snapshot-9"
 
 
+@pytest.mark.parametrize("first,second", [("b", "c"), ("c", "b")])
+def test_overlapping_turns_keep_parent_and_snapshot_from_preturn(first, second):
+    class Client(_CaptureClient):
+        def cognition_preturn(self, agent_id, **kwargs):
+            result = super().cognition_preturn(agent_id, **kwargs)
+            result["snapshot_token"] = "snapshot-" + kwargs["host_key"]
+            return result
+
+    client = Client()
+    _agent_session.set_session("agent-a", client)
+    _agent_session.declare_act("s", "hermes:s:a")
+    for turn in ("b", "c"):
+        pre_llm_hook.on_pre_llm_call(session_id="s", turn_id=turn, user_message="choose")
+    for turn in (first, second):
+        key = "hermes:s:" + turn
+        assert _agent_session.predecessor_act_key("s", key) == "hermes:s:a"
+        expected = ("hermes:s:a", "snapshot-" + key)
+        assert _agent_session.declare_act("s", key) == expected
+        assert _agent_session.declare_act("s", key) == expected
+
+
 def test_pre_llm_hook_forwards_normalized_host_conversation() -> None:
     client = _CaptureClient()
     _agent_session.set_session("agent-a", client)

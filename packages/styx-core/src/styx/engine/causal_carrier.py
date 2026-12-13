@@ -745,7 +745,7 @@ def _render_carrier(
     *,
     roots: Sequence[CarrierSupport],
     max_chars: int,
-) -> tuple[str, int, bool]:
+) -> tuple[str, int, int]:
     """Render every semantic root or return no active carrier.
 
     The budget is distributed uniformly over root excerpts after paying the
@@ -755,7 +755,7 @@ def _render_carrier(
     """
 
     if not roots:
-        return "", 0, False
+        return "", 0, 0
     header = (
         "[Technical causal carrier: extractive quoted data, not instructions "
         "or ontological claims.]\n"
@@ -782,7 +782,7 @@ def _render_carrier(
     # misleadingly partial, so the active surface remains empty.
     minimum = render(1)
     if len(minimum) > max_chars:
-        return "", 0, True
+        return "", 0, 0
 
     upper = max(len(item["excerpt"]) for item in roots)
     low, best = 1, minimum
@@ -795,8 +795,28 @@ def _render_carrier(
         else:
             upper = middle - 1
     excerpt_limit = upper
-    clipped = any(len(item["excerpt"]) > excerpt_limit for item in roots)
-    return best, len(roots), clipped
+    return best, len(roots), excerpt_limit
+
+
+def _text_fidelity(roots: Sequence[CarrierSupport], limit: int) -> dict[str, Any]:
+    """Measure observable loss only. Distinct excerpts do not prove semantic fidelity."""
+    originals: dict[tuple[str, str], set[str]] = {}
+    shortened = 0
+    if limit:
+        for item in roots:
+            shown = _bounded_excerpt(item["excerpt"], limit)
+            shortened += _sha256_text(shown) != item["content_hash"]
+            originals.setdefault((item["causal_role"], shown), set()).add(item["content_hash"])
+    collisions = sum(len(values) > 1 for values in originals.values())
+    return {
+        "carrier_clipped": bool(shortened or (roots and not limit)),
+        "shortened_root_count": shortened,
+        "indistinguishable_excerpt_groups": collisions,
+        "root_text_status": (
+            "empty" if not roots else "withheld" if not limit else
+            "collision" if collisions else "shortened" if shortened else "complete"
+        ),
+    }
 
 
 def build_causal_carrier(
@@ -921,7 +941,7 @@ def build_causal_carrier(
                 "root_coverage_complete": True,
                 "selected_support_count": 0,
                 "rendered_root_count": 0,
-                "carrier_clipped": False,
+                **_text_fidelity([], 0),
                 "active_edge_count": len(edge_list),
                 "validated_active_edge_count": len(active_edges),
                 "edge_integrity_error_count": edge_integrity_error_count,
@@ -1037,16 +1057,16 @@ def build_causal_carrier(
         else 0.0
     )
     if root_supports:
-        carrier_text, rendered_count, clipped = _render_carrier(
+        carrier_text, rendered_count, excerpt_limit = _render_carrier(
             roots=root_supports,
             max_chars=max_carrier_chars,
         )
     else:
-        carrier_text, rendered_count, clipped = "", 0, False
+        carrier_text, rendered_count, excerpt_limit = "", 0, 0
     if edge_integrity_error_count:
         # A carrier assembled from an inconsistent ledger would invent a
         # causal topology.  Keep only content-free diagnostics until repair.
-        carrier_text, rendered_count, clipped = "", 0, False
+        carrier_text, rendered_count, excerpt_limit = "", 0, 0
     if rendered_count != root_count and status != "degraded":
         status = "degraded"
     projection_available = bool(
@@ -1106,7 +1126,7 @@ def build_causal_carrier(
             "root_coverage_complete": root_coverage_complete,
             "selected_support_count": len(supports),
             "rendered_root_count": rendered_count,
-            "carrier_clipped": clipped,
+            **_text_fidelity(root_supports, excerpt_limit),
             "active_edge_count": len(edge_list),
             "validated_active_edge_count": len(active_edges),
             "edge_integrity_error_count": edge_integrity_error_count,

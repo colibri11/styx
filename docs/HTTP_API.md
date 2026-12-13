@@ -630,21 +630,41 @@ OpenClaw v2026.8.2
 
 `will_projection` не зависит от query. `coverage_hash`/`coverage_count`
 охватывают весь live eligible set, включая quarantined legacy rows и rows без
-embedding. Active `carrier_text` строится только из reducer-owned
-`validated_act_residue`; каждая его causal root представлена целиком или
-carrier становится недоступным — частичный prefix не выдаётся. Timestamp,
-UUID и embedding не задают порядок/семантику carrier: embedding используется
-только в retrieval/diagnostics. `projection_status` принимает
-`empty|provisional|ready|stale|degraded`; deprecated `formed=true` означает
-только exact current ready coverage и не является утверждением о воле,
-сознании или личности. Embedding/recall outage даёт `embed_available=false`
-и пустую query-реконструкцию, не стирая уже построенный carrier.
+embedding. Текст проекции и строгая реконструкция используют активные
+`validated_act_residue` и `validated_transform`. Для векторного поиска нужен
+эмбеддинг. Архив и уже выданный снимок сохраняют предыдущие данные.
+
+`projection_status` принимает `empty|provisional|ready|stale|degraded`.
+В публичном ответе `ready` и `formed` характеризуют структурный охват.
+Полноту текста показывает `will_projection.diagnostics.root_text_status`.
+
+- `complete` означает точное сохранение текста всех представленных корней.
+- `shortened` означает сокращение хотя бы одного корня.
+- `collision` означает совпадение показанных фрагментов разных текстов одной роли.
+- `withheld` означает отсутствие текста при наличии корней, `empty` — отсутствие корней.
+
+Числа сокращений и групп совпадений доступны в `shortened_root_count` и
+`indistinguishable_excerpt_groups`. Укороченная проекция со структурным статусом
+`ready` передаётся модели как `degraded` с `formed=false`. Если готовая проекция
+не помещается в общий бюджет, ядро убирает её целиком. В диагностике ответа
+`carrier_in_prompt` отражает доставку в сформированный ядром запрос,
+`carrier_unavailable_reason=complete_carrier_exceeds_prompt_budget` указывает
+на нехватку места. Старые снимки могут не содержать этих полей.
 
 `continuity_freshness` показывает состояние reduction непосредственного
 predecessor и фактический bounded wait. Default — 0.35 s,
 `STYX_COGNITION_REDUCTION_WAIT_S` clamp 0..5. При timeout последний полный
 carrier может остаться `projection_available=true`, но получает честный
 `stale`; pending/failure counters остаются видимы.
+
+Опциональный `require_fresh=true` откладывает выдачу снимка при неготовом
+предшественнике. После исчерпания времени ожидания сервер возвращает HTTP 503
+с `Retry-After: 1` и `detail.retryable=true`. Можно повторить тот же запрос.
+Терминальный сбой редукции возвращает HTTP 409 с `detail.retryable=false`.
+В обоих случаях сервер не создаёт снимок и не занимает наблюдения.
+`no_residue` завершает ожидание. При отсутствии предшественника первый ход
+разрешён. По умолчанию `require_fresh=false`, оба хоста продолжают работу.
+Режим входит в отпечаток запроса, его нельзя менять при повторе выданного снимка.
 
 Preturn выбирает до 4 `pending` observations (effective hard cap,
 даже если `STYX_COGNITION_PENDING_LIMIT` выше) и выдаёт их snapshot'у по
@@ -710,13 +730,41 @@ subjective line такой payload не может. Canonical asynchronous reduc
 разрешается при записи parent; timestamp/порядок доставки parentage не меняют.
 
 По умолчанию `snapshot_policy=explicit` и `parent_policy=explicit`: работают
-переданные `snapshot_token`/`parent_host_key`. Current OpenClaw adapter
-использует `latest_session` для обоих полей. Под per-agent transaction lock
-core выбирает только последний live, complete, unused unkeyed snapshot той же
-session и последний уже committed act той же session. Если snapshot истёк или
-отсутствует, act всё равно фиксируется с `snapshot_claimed=false`; snapshot
-другой session никогда не подставляется. Повтор того же `host_key` проверяется
-до выбора head/snapshot и не потребляет более новый envelope.
+переданные `snapshot_token`/`parent_host_key`. OpenClaw использует
+`latest_session`. У `assemble` отсутствует ключ будущего `commitTurn`.
+Допускается один завершённый, свободный, действующий снимок без ключа той же
+сессии. При пересечении с другой незанятой арендой ядро оставляет снимки
+свободными. В журнале `metadata.continuity_resolution.snapshot_source`
+различает `explicit`, `session_inferred`, `ambiguous`, `prompt_mismatch` и
+`unknown`. Для новых анонимных снимков OpenClaw отсутствие или несовпадение
+входного текста с принятым сообщением исключает привязку. Совпадение текста
+само по себе не подтверждает идентичность хода. Если в сессии остался
+незанятый снимок с тем же текстом или без проверяемого отпечатка, новый
+снимок не привязывается даже после истечения старой аренды. При сборке внутри цикла
+инструментов с параметром `budget` адаптер сохраняет сообщения хоста без
+новой аренды снимка. Хост уже использует исходную системную проекцию.
+
+Если передан `admission_parent_id`, ядро сопоставляет его с терминальной записью
+в пределах агента, сессии и поколения. Явный null обозначает начало ветви.
+При отсутствии однозначной записи `parent_source=unresolved`, слияния с текущей
+границей нет. Для прежнего клиента без этого поля допускается предположение
+по сессии до момента подготовки снимка. Повтор проверяется до выбора нового
+снимка. Конфликт явно переданного токена с агентом, сессией или ходом
+возвращает HTTP 409.
+
+Для хода без объявленного предшественника снимок фиксирует границу графа.
+Обработка соседнего хода позднее не расширяет эту границу. Слияние всей
+текущей границы сохраняется для прежней записи без координат хоста и снимка.
+К моменту редукции источник может быть заменён или забыт. Новые связи ведут к
+активному результату преобразования либо ближайшим сохранившимся предшественникам
+забытого узла. Старые результаты редукции и повтор выданного снимка не переписываются.
+
+Редуктор может дополнить свидетельство текущего акта ссылкой
+`{"source":"trace","memory_id":"<uuid>","use":"revised"}`. Допустимы
+`confirmed`, `revised`, `rejected`, `restored_reason`, `conflict`.
+Проверяется непустой след из замороженного текста запроса этого акта.
+Одного попадания в публичный список реконструкции недостаточно.
+Ссылка фиксирует вывод редуктора. Для проверки влияния нужен отдельный опыт.
 
 `tool_events` (до 64 суммарно) сохраняются ровно в переданном порядке с
 ordinal и kind `call|result|error`. Встроенные Hermes/OpenClaw adapters

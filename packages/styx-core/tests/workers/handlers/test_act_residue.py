@@ -494,6 +494,24 @@ def test_input_projection_includes_only_bounded_frozen_snapshot() -> None:
     projection, _ = _project_input(raw, agent_id="agent-a", act_id=act_id)
     assert projection["input_snapshot"] == raw["input_snapshot"]
 
+    trace_id = str(uuid.uuid4())
+    raw["input_snapshot"]["trace_coordinates"] = [{
+        "memory_id": trace_id, "content": "Previous decision.", "score": 1.0,
+        "kind": "decision", "role": "summary",
+    }]
+    _, coordinates = _project_input(raw, agent_id="agent-a", act_id=act_id)
+    refs = _act_residue_json_schema(coordinates)["$defs"]["evidence_ref"]["oneOf"]
+    variant = next(ref for ref in refs if ref["properties"]["source"]["const"] == "trace")
+    assert variant["properties"]["memory_id"]["enum"] == [trace_id]
+    trace = {"source": "trace", "memory_id": trace_id, "use": "revised"}
+    channel = {"source": "channel_output", "key": "assistant_response"}
+    response = _residue_response(evidence_refs=[channel, trace])
+    assert _validate_response(response, coordinates)[2][0]["evidence_refs"] == [channel, trace]
+    for invalid in ([trace], [channel, dict(trace, memory_id=str(uuid.uuid4()))],
+                    [channel, dict(trace, use="shown")]):
+        with pytest.raises(ValueError):
+            _validate_response(_residue_response(evidence_refs=invalid), coordinates)
+
     raw["input_snapshot"]["snapshot_token"] = "must-not-pass"
     with pytest.raises(ValueError, match="allowlist"):
         _project_input(raw, agent_id="agent-a", act_id=act_id)

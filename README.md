@@ -468,13 +468,13 @@ Anthropic / OpenAI / z.ai / Codex).
 ## Статус
 
 Актуальный опубликованный релиз репозитория —
-[`v1.0.21`](https://github.com/colibri11/styx/releases/tag/v1.0.21).
-В него входят `styx-core 1.8.1`, `styx-hermes 1.8.3` и OpenClaw plugin `0.8.1`.
+[`v1.0.22`](https://github.com/colibri11/styx/releases/tag/v1.0.22).
+В него входят `styx-core 1.9.0`, `styx-hermes 1.8.4` и OpenClaw plugin `0.8.2`.
 Пакеты сохраняют независимую нумерацию; история и состав checkpoint'ов — в
 [`CHANGELOG.md`](CHANGELOG.md).
 
-Исправлено чтение границы ветвящегося причинного графа; для обновления БД
-выполните `styx migrate` (миграции до `0016` включительно).
+Исправлены поиск после забывания и связь зависимых актов с исходными снимками.
+Схема остаётся на `0016`. Для более ранних схем выполните `styx migrate`.
 Изменения описаны в [changelog](CHANGELOG.md).
 Совместимость проверена с Hermes `v1.0.3` и OpenClaw `2026.12.10`.
 Требования OpenClaw к Node:

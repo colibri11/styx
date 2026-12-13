@@ -788,6 +788,21 @@ class AgentScopedQueries:
 
     # -- recall (search + tracking) ---------------------------------------
 
+    def recallable_ids(self, ids: list[uuid.UUID]) -> set[uuid.UUID]:
+        """Recheck cached hits against the same live set as search_similar."""
+        if not ids:
+            return set()
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM memories WHERE agent_id=%s AND id=ANY(%s::uuid[]) "
+                "AND memory_domain='subjective_trace' AND line_eligible "
+                "AND embedding IS NOT NULL AND superseded_by IS NULL "
+                "AND (line_provenance NOT IN ('validated_act_residue','validated_transform') "
+                "     OR line_status='active')",
+                (self._agent_id, ids),
+            )
+            return {row[0] for row in cur.fetchall()}
+
     def search_similar(
         self,
         *,
@@ -872,6 +887,8 @@ class AgentScopedQueries:
             WHERE m.agent_id = %(agent_id)s
               AND m.embedding IS NOT NULL
               AND m.superseded_by IS NULL
+              AND (m.line_provenance NOT IN ('validated_act_residue','validated_transform')
+                   OR m.line_status='active')
               AND m.memory_domain = 'subjective_trace'
               AND m.line_eligible = true
               {snapshot_clause}
@@ -1371,6 +1388,8 @@ class AgentScopedQueries:
                 "  FROM memories "
                 " WHERE id <> %s "
                 "   AND superseded_by IS NULL "
+                "   AND (line_provenance NOT IN ('validated_act_residue','validated_transform') "
+                "        OR line_status='active') "
                 "   AND embedding IS NOT NULL "
                 "   AND (embedding <=> %s::vector) < %s "
                 " ORDER BY embedding <=> %s::vector ASC, created_at ASC "
@@ -1576,8 +1595,10 @@ class AgentScopedQueries:
             with self._conn.cursor() as cur:
                 cur.execute(
                     "SELECT id, LEFT(content, 100) FROM memories "
-                    " WHERE id = ANY(%s::uuid[])",
-                    (ids,),
+                    " WHERE id = ANY(%s::uuid[]) "
+                    " AND (line_provenance NOT IN ('validated_act_residue','validated_transform') "
+                    "      OR (agent_id=%s AND line_status='active' AND superseded_by IS NULL))",
+                    (ids, self._agent_id),
                 )
                 previews = {r[0]: r[1] for r in cur.fetchall()}
 
@@ -2118,6 +2139,8 @@ class AgentScopedQueries:
             "WHERE agent_id = %s "
             "  AND created_at > now() - make_interval(hours => %s) "
             "  AND superseded_by IS NULL "
+            "  AND (line_provenance NOT IN ('validated_act_residue','validated_transform') "
+            "       OR line_status='active') "
             "ORDER BY created_at DESC "
             "LIMIT %s"
         )
@@ -3276,6 +3299,8 @@ class AgentScopedQueries:
             "agent_id = %(agent_id)s",
             "embedding IS NOT NULL",
             "superseded_by IS NULL",
+            "(line_provenance NOT IN ('validated_act_residue','validated_transform') "
+            "OR line_status='active')",
         ]
         params: dict[str, Any] = {
             "qvec": _vector_literal(query_vector),

@@ -31,6 +31,27 @@ MAX_JSON_NODES = 256
 MAX_JSON_BYTES = 32_768
 MAX_PARENT_DEPTH = 1024
 COMMIT_REQUEST_HASH_METADATA_KEY = "_styx_commit_request_sha256"
+_TURN_PROMPT = "_styx_openclaw_prompt_sha256"
+
+
+def _prompt_digest(token: str, text: str) -> str:
+    # A mismatch vetoes a proposed association. Text equality is never an act ID.
+    return hashlib.sha256(f"{token}\0{text}".encode("utf-8")).hexdigest()
+
+
+def _has_unresolved_prompt(cur, agent_id, session_id, token, prompt: str) -> bool:
+    """Lease expiry does not preclude a late delivery from the host outbox."""
+    cur.execute(
+        "SELECT token, response_payload->>%s AS prompt_hash FROM cognitive_snapshots "
+        "WHERE agent_id=%s AND session_id=%s AND host_key IS NULL AND token<>%s "
+        "AND used_by_act_id IS NULL AND response_payload IS NOT NULL",
+        (_TURN_PROMPT, agent_id, session_id, token),
+    )
+    return any(
+        not row["prompt_hash"] or row["prompt_hash"] == _prompt_digest(row["token"], prompt)
+        for row in cur
+    )
+
 
 _MODEL_PRIVATE_COORDINATE_KEYS = frozenset(
     {
@@ -64,6 +85,10 @@ class SnapshotReplayConflict(ValueError):
 
 class CognitiveCommitConflict(ValueError):
     """A committed host key cannot be reused for different caller semantics."""
+
+
+class PredecessorNotReady(ValueError):
+    """A fresh snapshot was requested but the predecessor has no usable result."""
 
 
 class CognitionPromptBudgetExceeded(ValueError):
@@ -276,7 +301,10 @@ def ensure_will_projection(
                 (agent_id, version),
             )
             cached = cur.fetchone()
-            if cached is not None:
+            # Rebuild pre-diagnostic projections once, keeping frozen snapshots intact.
+            if cached is not None and "root_text_status" in (
+                (cached["carrier_payload"] or {}).get("diagnostics") or {}
+            ):
                 payload = dict(cached["carrier_payload"] or {})
                 base_status = str(
                     payload.get("base_projection_status")
@@ -507,7 +535,8 @@ def strict_reconstruction(
             "       1 - (embedding <=> %s::vector) AS score "
             "FROM memories WHERE agent_id=%s "
             "  AND memory_domain='subjective_trace' AND line_eligible=true "
-            "  AND line_provenance = 'validated_act_residue' "
+            "  AND line_provenance IN ('validated_act_residue','validated_transform') "
+            "  AND line_status = 'active' "
             "  AND superseded_by IS NULL AND embedding IS NOT NULL "
             "ORDER BY embedding <=> %s::vector, seq DESC LIMIT %s",
             (qvec, agent_id, qvec, min(max(1, limit), MAX_TRACES)),
@@ -629,7 +658,7 @@ def load_snapshot_replay(
     payload = existing["response_payload"]
     if not isinstance(payload, dict):
         raise SnapshotReplayConflict("host_key snapshot envelope is incomplete")
-    return dict(payload)
+    return {key: value for key, value in payload.items() if key != _TURN_PROMPT}
 
 
 def complete_snapshot_response(
@@ -637,8 +666,14 @@ def complete_snapshot_response(
     agent_id: str,
     snapshot_token: str,
     response: dict[str, Any],
+    *,
+    openclaw_prompt: str | None = None,
 ) -> None:
     """Freeze the public envelope beside the token before committing it."""
+    if openclaw_prompt is not None:
+        response = {**response, _TURN_PROMPT: (
+            _prompt_digest(snapshot_token, openclaw_prompt) if openclaw_prompt else ""
+        )}
     with conn.cursor() as cur:
         cur.execute(
             "UPDATE cognitive_snapshots SET response_payload=%s "
@@ -791,7 +826,7 @@ def commit_cognitive_act(
         raise ValueError("unsupported snapshot_policy")
     if parent_policy not in {"explicit", "latest_session"}:
         raise ValueError("unsupported parent_policy")
-    request_hash, safe_metadata = _commit_request_fingerprint(
+    coordinates: dict[str, Any] = dict(
         agent_id=agent_id,
         host_key=host_key,
         parent_host_key=parent_host_key,
@@ -804,9 +839,9 @@ def commit_cognitive_act(
         channel_output=channel_output,
         actions=actions,
         consequences=consequences,
-        metadata=metadata,
         execution_provenance=execution_provenance,
     )
+    request_hash, safe_metadata = _commit_request_fingerprint(**coordinates, metadata=metadata)
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             "SELECT id,metadata FROM cognitive_acts WHERE agent_id=%s AND host_key=%s",
@@ -820,6 +855,21 @@ def commit_cognitive_act(
                 if isinstance(existing_metadata, dict)
                 else None
             )
+            if (stored_hash is not None and stored_hash != request_hash
+                    and metadata.get("platform") == "openclaw"
+                    and isinstance(metadata.get("extra"), dict)
+                    and metadata["extra"].get("projection_scope") == "accepted_durable_turn"
+                    and "admission_parent_id" in metadata["extra"]
+                    and isinstance(existing_metadata.get("extra"), dict)
+                    and "admission_parent_id" not in existing_metadata["extra"]):
+                # An old outbox delivery can be retried by a newer adapter.
+                # Only the newly introduced coordinate may differ. The old
+                # parent and snapshot remain authoritative for this duplicate.
+                legacy = dict(metadata["extra"])
+                legacy.pop("admission_parent_id")
+                request_hash, _ = _commit_request_fingerprint(
+                    **coordinates, metadata={**metadata, "extra": legacy},
+                )
             if stored_hash is not None and stored_hash != request_hash:
                 raise CognitiveCommitConflict(
                     "host_key was already committed with a different request"
@@ -840,45 +890,98 @@ def commit_cognitive_act(
                 tuple(row["id"] for row in cur.fetchall()),
             )
 
-        effective_parent_host_key = parent_host_key
-        if (
-            parent_policy == "latest_session"
-            and effective_parent_host_key is None
-            and session_id is not None
-        ):
-            cur.execute(
-                "SELECT host_key FROM cognitive_acts "
-                "WHERE agent_id=%s AND session_id=%s "
-                "ORDER BY completed_at DESC NULLS LAST,created_at DESC,id DESC LIMIT 1",
-                (agent_id, session_id),
-            )
-            latest_parent = cur.fetchone()
-            if latest_parent is not None:
-                effective_parent_host_key = latest_parent["host_key"]
-
         effective_snapshot_token = snapshot_token
+        snapshot_source = "explicit" if snapshot_token else "unknown"
         if (
             snapshot_policy == "latest_session"
             and effective_snapshot_token is None
             and session_id is not None
         ):
             cur.execute(
-                "SELECT token FROM cognitive_snapshots "
+                "SELECT token, response_payload->>%s AS prompt_hash, "
+                "EXISTS (SELECT 1 FROM cognitive_snapshots prior "
+                "WHERE prior.agent_id=s.agent_id AND prior.session_id=s.session_id "
+                "AND prior.token<>s.token AND prior.host_key IS NULL "
+                "AND prior.used_by_act_id IS NULL AND prior.response_payload IS NOT NULL "
+                "AND prior.lease_expires_at > s.created_at "
+                "AND prior.created_at < s.lease_expires_at) AS overlapping "
+                "FROM cognitive_snapshots s "
                 "WHERE agent_id=%s AND session_id=%s AND host_key IS NULL "
                 "  AND used_by_act_id IS NULL AND response_payload IS NOT NULL "
                 "  AND lease_expires_at > clock_timestamp() "
-                "ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
-                (agent_id, session_id),
+                "ORDER BY created_at DESC LIMIT 2 FOR UPDATE",
+                (_TURN_PROMPT, agent_id, session_id),
             )
-            latest_snapshot = cur.fetchone()
-            if latest_snapshot is not None:
-                effective_snapshot_token = latest_snapshot["token"]
+            candidates = cur.fetchall()
+            if len(candidates) == 1 and not candidates[0]["overlapping"]:
+                candidate = candidates[0]
+                prompt = channel_output.get("user_message")
+                if candidate["prompt_hash"] is not None and (
+                    not isinstance(prompt, str) or not prompt
+                    or _prompt_digest(candidate["token"], prompt) != candidate["prompt_hash"]
+                ):
+                    snapshot_source = "prompt_mismatch"
+                elif candidate["prompt_hash"] and _has_unresolved_prompt(
+                    cur, agent_id, session_id, candidate["token"], prompt
+                ):
+                    snapshot_source = "ambiguous"
+                else:
+                    effective_snapshot_token = candidate["token"]
+                    snapshot_source = "session_inferred"
+            elif candidates:
+                # assemble has no advancementKey. Never acknowledge another
+                # turn's observations just because it assembled more recently.
+                snapshot_source = "ambiguous"
+
+        effective_parent_host_key = parent_host_key
+        parent_source = "explicit" if parent_host_key else "unknown"
+        if parent_policy == "latest_session" and parent_host_key is None and session_id:
+            extra = safe_metadata.get("extra")
+            if (safe_metadata.get("platform") == "openclaw" and isinstance(extra, dict)
+                    and extra.get("projection_scope") == "accepted_durable_turn"
+                    and "admission_parent_id" in extra):
+                entry = extra["admission_parent_id"]
+                generation = extra.get("admission_generation")
+                parent_source = "transcript_root" if entry is None else "unresolved"
+                if (isinstance(entry, str) and 0 < len(entry) <= 256
+                        and isinstance(generation, str) and generation
+                        and entry == metadata["extra"].get("admission_parent_id")
+                        and generation == metadata["extra"].get("admission_generation")):
+                    cur.execute(
+                        "SELECT host_key FROM cognitive_acts WHERE agent_id=%s AND session_id=%s "
+                        "AND metadata->>'platform'='openclaw' "
+                        "AND metadata#>>'{extra,projection_scope}'='accepted_durable_turn' "
+                        "AND metadata#>>'{extra,terminal_generation}'=%s "
+                        "AND metadata#>>'{extra,terminal_entry_id}'=%s LIMIT 2",
+                        (agent_id, session_id, generation, entry),
+                    )
+                    matches = cur.fetchall()
+                    if len(matches) == 1:
+                        effective_parent_host_key = matches[0]["host_key"]
+                        parent_source = "transcript"
+            elif snapshot_source in {"ambiguous", "prompt_mismatch"}:
+                parent_source = "ambiguous"
+            else:
+                cur.execute(
+                    "SELECT host_key FROM cognitive_acts "
+                    "WHERE agent_id=%s AND session_id=%s "
+                    "AND (%s::text IS NULL OR completed_at <= "
+                    "(SELECT created_at FROM cognitive_snapshots WHERE agent_id=%s AND token=%s)) "
+                    "ORDER BY completed_at DESC NULLS LAST,created_at DESC,id DESC LIMIT 1",
+                    (agent_id, session_id, effective_snapshot_token, agent_id, effective_snapshot_token),
+                )
+                latest_parent = cur.fetchone()
+                if latest_parent is not None:
+                    effective_parent_host_key = latest_parent["host_key"]
+                    parent_source = "session_inferred"
 
         metadata = {
             **safe_metadata,
             "continuity_resolution": {
                 "snapshot_policy": snapshot_policy,
                 "snapshot_claimed": effective_snapshot_token is not None,
+                "snapshot_source": snapshot_source,
+                "parent_source": parent_source,
                 "parent_policy": parent_policy,
                 "parent_resolved": effective_parent_host_key is not None,
             },
@@ -891,17 +994,19 @@ def commit_cognitive_act(
 
         if effective_snapshot_token:
             cur.execute(
-                "SELECT line_version,host_key,used_by_act_id FROM cognitive_snapshots "
+                "SELECT line_version,host_key,session_id,used_by_act_id FROM cognitive_snapshots "
                 "WHERE token=%s AND agent_id=%s FOR UPDATE",
                 (effective_snapshot_token, agent_id),
             )
             snapshot = cur.fetchone()
             if snapshot is None:
-                raise ValueError("snapshot_token is unknown for this agent")
+                raise CognitiveCommitConflict("snapshot_token is unknown for this agent")
+            if snapshot["session_id"] is not None and snapshot["session_id"] != session_id:
+                raise CognitiveCommitConflict("snapshot_token is fenced to a different session")
             if snapshot["host_key"] is not None and snapshot["host_key"] != host_key:
-                raise ValueError("snapshot_token is fenced to a different host_key")
+                raise CognitiveCommitConflict("snapshot_token is fenced to a different host_key")
             if snapshot["used_by_act_id"] is not None:
-                raise ValueError("snapshot_token has already been committed")
+                raise CognitiveCommitConflict("snapshot_token has already been committed")
             input_line_version = int(snapshot["line_version"])
 
         parent_id = None
@@ -1170,8 +1275,12 @@ def build_system_prompt_addition(
         active_status = "empty"
     raw_carrier = str(will.get("carrier_text", ""))
     carrier_available = bool(will.get("projection_available")) and bool(raw_carrier)
+    # Preserve the public graph status and the frozen envelope schema. A
+    # lossy excerpt must not present itself to the model as a complete line.
+    if active_status == "ready" and (will.get("diagnostics") or {}).get("carrier_clipped"):
+        active_status = "degraded"
     projection = {
-        "formed": bool(will.get("formed")),
+        "formed": bool(will.get("formed")) and active_status == "ready",
         "projection_status": active_status,
         "projection_available": carrier_available,
         # Full storage versions/counts/hashes include quarantine and stay on

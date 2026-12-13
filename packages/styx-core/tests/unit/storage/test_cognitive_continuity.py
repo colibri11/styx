@@ -627,6 +627,8 @@ def test_prompt_keeps_every_carrier_root_under_optional_surface_pressure() -> No
 
     assert visible["projection_available"] is True
     assert visible["carrier_text"] == carrier["carrier_text"]
+    assert carrier["projection_status"] == "ready"
+    assert visible["projection_status"] == "degraded" and not visible["formed"]
     for index in range(96):
         assert f"marker-{index:03d}" in visible["carrier_text"]
 

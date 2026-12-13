@@ -38,6 +38,9 @@ class _FakeConn:
 
 
 class _FakeQueries:
+    def recallable_ids(self, ids):
+        return set(ids)
+
     def __init__(self, *, db_hits: list[MemoryHit], agent_id: str = "test-agent"):
         self._db_hits = db_hits
         self.agent_id = agent_id

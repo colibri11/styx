@@ -23,6 +23,7 @@ from styx.http.models import (
 from styx.storage.cognition import (
     CognitiveCommitConflict,
     CognitionPromptBudgetExceeded,
+    PredecessorNotReady,
     SnapshotReplayConflict,
 )
 from styx.storage.observations import ObservationBackpressure, ObservationConflict
@@ -69,6 +70,13 @@ def preturn(req: CognitionPreturnRequest) -> CognitionPreturnResponse:
     payload = req.model_dump(exclude={"agent_id"})
     try:
         result = session.core.cognition_preturn(**payload)
+    except PredecessorNotReady as exc:
+        terminal = str(exc) == "terminal_failure"
+        raise HTTPException(
+            status_code=409 if terminal else 503,
+            detail={"reduction_status": str(exc), "retryable": not terminal},
+            headers=None if terminal else {"Retry-After": "1"},
+        ) from exc
     except SnapshotReplayConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except CognitionPromptBudgetExceeded as exc:

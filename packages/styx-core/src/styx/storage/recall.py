@@ -137,7 +137,14 @@ def recall_full(
         snapshot=snapshot,
     )
     seen_ids = {h.id for h in db_hits}
-    raw_hits = list(db_hits) + [h for h in hot_candidates if h.id not in seen_ids]
+    supplement = [h for h in hot_candidates if h.id not in seen_ids]
+    if supplement:
+        live = queries.recallable_ids([h.id for h in supplement])
+        for hit in supplement:
+            if hit.id not in live:
+                hot_tier.invalidate(queries.agent_id, hit.id)
+        supplement = [h for h in supplement if h.id in live]
+    raw_hits = list(db_hits) + supplement
     queried_count = len(raw_hits)
 
     if full_config.min_score > 0:

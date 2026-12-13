@@ -1448,3 +1448,48 @@ def test_missing_explicit_parent_is_pending_but_empty_session_is_fresh(
         assert explicit["reduction_status"] == "predecessor_pending"
         assert fallback["fresh"] is True
         assert fallback["reduction_status"] == "absent"
+
+
+@pytest.mark.parametrize("operation", ["forget", "reinterpret", "consolidate", "chain", "forget_root"])
+@pytest.mark.parametrize("via_empty", [False, True])
+def test_child_uses_retained_parent_not_concurrent_branch(wave38_db, operation, via_empty):
+    from styx.storage.causal_graph import apply_causal_forgetting, apply_causal_transform
+
+    with psycopg.connect(wave38_db) as conn:
+        def write(key, parent=None, empty=False):
+            act = _insert_act(conn, host_key=key, parent_host_key=parent)
+            scheduled = schedule_act_reduction(conn, "agent-a", act)
+            args = dict(reducer_version="act_residue_v1", input_hash=scheduled.input_hash,
+                        residues=[] if empty else [_residue(content=f"Decision {key}.")])
+            return apply_act_reduction(conn, "agent-a", act, **args)
+
+        a = write("a").memory_ids[0]
+        b = write("b", "a").memory_ids[0]
+        if via_empty:
+            assert write("empty", "b", True).predecessor_frontier == (b,)
+        sibling = write("sibling", "a").memory_ids[0]
+        if operation == "forget_root":
+            apply_causal_forgetting(conn, "agent-a", operation_key="remove", memory_ids=[a, b],
+                                    reason_code="bounded_relevance_v1")
+            expected = None
+        elif operation == "forget":
+            apply_causal_forgetting(conn, "agent-a", operation_key="remove", memory_ids=[b],
+                                    reason_code="bounded_relevance_v1")
+            expected = a
+        else:
+            result = apply_causal_transform(
+                conn, "agent-a", operation_key="change",
+                operation_kind="reinterpret" if operation == "chain" else operation,
+                source_memory_ids=[a, b] if operation == "consolidate" else [b],
+                content="Updated decision", embedding=None, kind="decision", visibility="shared",
+            )
+            expected = result.target_memory_ids[0]
+            if operation == "chain":
+                expected = apply_causal_transform(
+                    conn, "agent-a", operation_key="again", operation_kind="reinterpret",
+                    source_memory_ids=[expected], content="Final decision", embedding=None,
+                    kind="decision", visibility="shared",
+                ).target_memory_ids[0]
+        child = write("child", "empty" if via_empty else "b")
+        assert child.predecessor_frontier == ((expected,) if expected else ())
+        assert set(load_causal_line_state(conn, "agent-a").frontier) == {sibling, *child.memory_ids}

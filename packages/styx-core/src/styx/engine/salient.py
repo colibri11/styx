@@ -79,11 +79,16 @@ def build_salient_block(
         return None
 
     drift = focus_tracker.observe(handle.agent_id, last_user_embed)
-    if drift or state.cached_salient is None:
-        salient = _fresh_salient(handle, last_user, query_vector=last_user_embed)
-        focus_tracker.set_cached(handle.agent_id, salient)
-        return salient
-    return state.cached_salient
+    cached, ids = focus_tracker.get_cached(handle.agent_id)
+    if not drift and cached is not None and ids:
+        try:
+            if handle.queries.recallable_ids(list(ids)) == set(ids):
+                return cached
+        except Exception:
+            log.warning("salient skip: cannot validate cached sources")
+            return None
+    focus_tracker.set_cached(handle.agent_id, None)
+    return _fresh_salient(handle, last_user, query_vector=last_user_embed)
 
 
 def _fresh_salient(
@@ -117,7 +122,11 @@ def _fresh_salient(
         return None
 
     text = format_recall_text(result)
-    return {"role": "user", "content": f"{SALIENT_MARKER}\n{text}"}
+    block = {"role": "user", "content": f"{SALIENT_MARKER}\n{text}"}
+    focus_tracker.set_cached(
+        handle.agent_id, block, source_ids=tuple(hit.id for hit in result.memories),
+    )
+    return block
 
 
 def _find_last_user_text(messages: list[dict[str, Any]]) -> str | None:

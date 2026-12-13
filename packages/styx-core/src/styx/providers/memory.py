@@ -3486,6 +3486,7 @@ class StyxMemoryCore:
         session_id: str | None = None,
         token_budget: int | None = None,
         prompt_max_chars: int | None = None,
+        require_fresh: bool = False,
         model: str | None = None,
         platform: str | None = None,
         planned_execution_provenance: dict[str, Any] | None = None,
@@ -3558,6 +3559,7 @@ class StyxMemoryCore:
                     "messages": normalized,
                     "query": effective_query,
                     "parent_host_key": parent_host_key,
+                    **({"require_fresh": True} if require_fresh else {}),
                     "session_id": session_id,
                     "token_budget": token_budget,
                     **(
@@ -3583,6 +3585,7 @@ class StyxMemoryCore:
                 log.warning("cognition_preturn recall embed unavailable: %s", exc)
 
         from styx.storage.cognition import (
+            PredecessorNotReady,
             build_system_prompt_addition,
             complete_snapshot_response,
             ensure_will_projection,
@@ -3635,7 +3638,8 @@ class StyxMemoryCore:
                         self._conn.rollback()
                         raise
                 now = time.monotonic()
-                if freshness.get("fresh") is True or now >= deadline:
+                if (freshness.get("fresh") is True or now >= deadline
+                        or (require_fresh and freshness.get("reduction_status") == "terminal_failure")):
                     break
                 time.sleep(min(0.025, max(0.0, deadline - now)))
             freshness = {
@@ -3675,6 +3679,8 @@ class StyxMemoryCore:
                         "waited_ms": freshness.get("waited_ms", 0),
                         "timed_out": locked_freshness.get("fresh") is not True,
                     }
+                if require_fresh and not freshness["fresh"]:
+                    raise PredecessorNotReady(freshness["reduction_status"])
                 will = ensure_will_projection(self._conn, self._agent_id)
                 traces = strict_reconstruction(
                     self._conn, self._agent_id, query_vector,
@@ -3763,6 +3769,12 @@ class StyxMemoryCore:
                 public_will = {
                     key: value for key, value in will.items() if key != "embedding"
                 }
+                delivered = json.loads(prompt.split("\n", 2)[1])["technical_projection"]
+                public_will["diagnostics"] = {
+                    **will.get("diagnostics", {}),
+                    "carrier_in_prompt": bool(delivered["carrier_text"]),
+                    "carrier_unavailable_reason": delivered.get("carrier_unavailable_reason"),
+                }
                 response = {
                     "messages": normalized,
                     "line_version": will["line_version"],
@@ -3791,7 +3803,8 @@ class StyxMemoryCore:
                     default=lambda value: value.isoformat(),
                 ))
                 complete_snapshot_response(
-                    self._conn, self._agent_id, snapshot_token, frozen
+                    self._conn, self._agent_id, snapshot_token, frozen,
+                    openclaw_prompt=(query or "") if platform == "openclaw" and not host_key else None,
                 )
                 self._conn.commit()
                 return frozen
