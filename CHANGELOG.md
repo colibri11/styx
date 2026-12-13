@@ -7,6 +7,46 @@
 пакет где это неоднозначно (`[1.0.2]`/`[1.0.3]` ниже — релизы `styx-hermes`,
 `styx-core` тогда оставался на 1.0.1).
 
+## [v1.0.20] — 2026-12-13
+
+Подготовлен релиз совместимости с Hermes `v1.0.3` и OpenClaw `2026.12.10`.
+Состав: `styx-core 1.8.0`, `styx-hermes 1.8.2`, OpenClaw plugin `0.8.1`.
+
+### Совместимость
+
+- Обновлены canonical host pins и точно закреплённый npm SDK/lock.
+- Сохранены профильная изоляция и роль memory provider в Hermes;
+  `MemoryProvider`, `MemoryManager` и транспорты проверены по exact tag.
+- OpenClaw сохраняет durable `commitTurn`, rich-message passthrough и
+  прежний минимум Gateway `2026.12.5`. Новый необязательный compaction
+  `reason` не требует изменения поведения адаптера.
+- Обновлены build provenance, версии адаптеров и deployment-инструкции.
+
+### Inference и эмбеддинги
+
+- Добавлены настройки inference backends, OpenAI-compatible inference и
+  выполнение служебных model calls через host-плагины Hermes/OpenClaw.
+- Добавлена возобновляемая фоновая миграция эмбеддингов между профилями:
+  `styx embedding-migration start|status|pause|resume|cancel|activate`.
+  Текущий поиск продолжает использовать активные векторы до явного переключения.
+- Backfill учитывает foreground inference и приоритет свежих данных.
+  Активация проверяет актуальность очереди и выполняет атомарное переключение
+  при отсутствии активных runtime locks.
+- Релиз включает миграцию БД `0015_embedding_migrations.sql`.
+  При обновлении с `v1.0.19` выполните `styx migrate`; смена модели эмбеддингов
+  запускается отдельно и не происходит автоматически.
+
+### Проверка
+
+- Hermes exact-source host-suite: 240 passed; контейнерный прогон с
+  исходниками `v1.0.3`: 244 passed. Drift: 35/35.
+- OpenClaw: TypeScript build, контрактные тесты, host-model/social-client
+  на Node 24.22.1 и реальный `plugins inspect --runtime` npm `2026.12.10`:
+  Styx активирован, `diagnostics: []`.
+
+Upstream: [Hermes 1.0.3](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.3),
+[OpenClaw 2026.12.10](https://github.com/openclaw/openclaw/releases/tag/v2026.12.10).
+
 ## [v1.0.19] — 2026-12-09
 
 Исправление доставки памяти в Hermes 1.0. В релиз входят `styx-core 1.7.2`

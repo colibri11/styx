@@ -49,3 +49,6 @@ htmlcov/
 # Node toolchain (extensions/styx — OpenClaw plugin, волна 26)
 node_modules/
 *.tsbuildinfo
+
+# Local compatibility audit downloads and logs.
+.cache/

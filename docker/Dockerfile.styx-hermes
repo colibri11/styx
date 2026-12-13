@@ -34,9 +34,9 @@
 # Build:
 #   docker compose -f docker/docker-compose.test.yml build hermes-styx
 #   (HERMES_IMAGE передаётся из compose; для прода —
-#    --build-arg HERMES_IMAGE=nousresearch/hermes-agent:v1.0.0)
+#    --build-arg HERMES_IMAGE=nousresearch/hermes-agent:v1.0.3)
 
-ARG HERMES_IMAGE=nousresearch/hermes-agent:v1.0.0
+ARG HERMES_IMAGE=nousresearch/hermes-agent:v1.0.3
 FROM ${HERMES_IMAGE}
 
 USER root

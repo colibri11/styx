@@ -18,3 +18,4 @@ dist
 
 # Local upstream checkouts and compatibility caches.
 downloads
+.cache

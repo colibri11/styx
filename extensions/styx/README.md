@@ -1,15 +1,14 @@
 # styx — OpenClaw plugin (TypeScript)
 
-Версия плагина: **0.8.0**; репозиторный релиз
-[`v1.0.18`](https://github.com/colibri11/styx/releases/tag/v1.0.18).
+Подготовленная версия плагина: **0.8.1** (ещё не опубликована).
 Требуется Node **>=24.16.0 <25 или >=26.1.0**; Node 22 и 25 не поддерживаются.
 
 OpenClaw plugin под `~/.openclaw/plugins/styx/`. Подключает Styx-core
 (FastAPI HTTP API daemon) к OpenClaw gateway: tools (`api.registerTool`) и
 durable context engine (`api.registerContextEngine`).
 
-Требуется **OpenClaw >= 2026.12.5**. Плагин собирается и проверяется с точно
-этой версией из lock-файла. Он объявляет current-turn fence и atomic
+Требуется **OpenClaw >= 2026.12.5**. Плагин собирается и проверяется с
+точно закреплённым OpenClaw **2026.12.10** из lock-файла. Он объявляет current-turn fence и atomic
 idempotent advancement, поэтому OpenClaw не деградирует persistent turn к
 legacy context engine.
 
