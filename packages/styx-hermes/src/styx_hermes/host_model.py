@@ -9,6 +9,7 @@ import threading
 import time
 
 import requests
+from jsonschema import ValidationError
 
 from styx_hermes import _agent_session
 from styx_hermes._profile import profile_key, profile_value
@@ -71,20 +72,87 @@ def _poll(key: tuple[str, str, str], llm, token: str) -> None:
             _executors.pop(key, None)
 
 
+_CORRECTION = (
+    "The previous response failed schema validation. Return exactly one JSON object "
+    "with no_residue, reason and residues. Start with { and end with }. "
+    "Do not quote or escape the whole object. No Markdown or commentary. "
+    "Follow the schema, including the length limit on reason."
+)
+
+
+def _is_reduction_schema(schema) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    # The evidence-free variant has just the no_residue branch.
+    branches = schema.get("oneOf", [schema])
+    return isinstance(branches, list) and bool(branches) and all(
+        isinstance(branch, dict) and branch.get("type") == "object"
+        and set(branch.get("required", ())) == {"no_residue", "reason", "residues"}
+        for branch in branches
+    )
+
+
+def _json_type(value) -> str:
+    return {
+        str: "string", dict: "object", list: "array", bool: "boolean",
+        int: "number", float: "number", type(None): "null",
+    }.get(type(value), "unknown")
+
+
+def _complete(llm, instructions: str, user_input: str, schema, timeout_s: float) -> str | None:
+    deadline = time.monotonic() + timeout_s - 1  # reserve the completion POST
+    reduction = _is_reduction_schema(schema)
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if attempt and remaining < 0.1:
+            break
+        path = "$"
+        try:
+            result = llm.complete_structured(
+                instructions=instructions or "Return one JSON value.",
+                input=[{"type": "text", "text": user_input}],
+                json_schema=schema, json_mode=schema is None,
+                purpose="styx.memory", timeout=max(0.1, remaining),
+            )
+        except ValueError as exc:
+            # Hermes wraps schema failures. Other ValueErrors can be request errors.
+            error = exc.__cause__
+            if not reduction or not isinstance(error, ValidationError):
+                raise
+            # jsonschema may select a nested oneOf error as the best match.
+            while error.parent is not None:
+                error = error.parent
+            root_type = _json_type(error.instance) if not error.path else "unknown"
+            # A oneOf failure wraps errors from both branches. Report a field
+            # only when the failing constraint identifies it unambiguously.
+            if any(e.validator == "maxLength" and list(e.path) == ["reason"]
+                   for e in [error, *error.context]):
+                path = "$.reason"
+                root_type = "object"
+            category = "schema"
+        else:
+            root = result.parsed
+            if not reduction or isinstance(root, dict):
+                return json.dumps(root, ensure_ascii=False) if root is not None else result.text
+            # Hermes also returns unparseable text with parsed=None.
+            category = "unparsed" if root is None else "schema"
+            root_type = _json_type(root) if root is not None else "unknown"
+
+        # Never log validation messages, instance values or model-supplied paths.
+        log.warning("Reduction output rejected category=%s root=%s path=%s attempt=%d",
+                    category, root_type, path, attempt + 1)
+        if not attempt:
+            instructions += "\n\n" + _CORRECTION
+    return None
+
+
 def _execute(client: requests.Session, base_url: str, agent_id: str, llm, request: dict) -> None:
     messages = request["messages"]
     instructions = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
     user_input = "\n\n".join(message["content"] for message in messages if message["role"] == "user")
     payload = {"agent_id": agent_id, "request_id": request["request_id"], "status": "retry"}
     try:
-        result = llm.complete_structured(
-            instructions=instructions or "Return one JSON value.",
-            input=[{"type": "text", "text": user_input}],
-            json_schema=request["json_schema"],
-            json_mode=request["json_schema"] is None,
-            purpose="styx.memory", timeout=max(0.1, request["timeout_s"] - 1),
-        )
-        text = json.dumps(result.parsed, ensure_ascii=False) if result.parsed is not None else result.text
+        text = _complete(llm, instructions, user_input, request["json_schema"], request["timeout_s"])
         if isinstance(text, str) and len(text) <= 131072:
             payload.update(status="ok", text=text)
         else:

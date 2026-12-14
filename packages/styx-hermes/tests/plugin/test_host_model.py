@@ -34,3 +34,85 @@ def test_hermes_host_model_uses_structured_call_for_bound_agent():
     assert result["request_id"] == "request"
     assert result["status"] == "ok"
     assert json.loads(result["text"]) == {"valid": True}
+
+
+def _run_reduction(monkeypatch, replies, *, evidence=True, timeout=10):
+    from agent.plugin_llm import _parse_structured_text
+    from styx.workers.handlers.act_residue import ActCoordinates, _act_residue_json_schema
+    from styx_hermes import host_model
+
+    coords = ActCoordinates(frozenset({"text"} if evidence else ()), frozenset(),
+                            frozenset(), frozenset())
+    schema = _act_residue_json_schema(coords)
+    calls, posts = [], []
+    clock = [0]
+    monkeypatch.setattr(host_model, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def complete_structured(**kwargs):
+        calls.append(kwargs)
+        clock[0] += 2
+        reply = replies[len(calls) - 1]
+        if isinstance(reply, Exception):
+            raise reply
+        parsed, _ = _parse_structured_text(
+            text=reply, json_mode=kwargs["json_mode"], json_schema=kwargs["json_schema"],
+        )
+        return SimpleNamespace(parsed=parsed, text=reply)
+
+    def post(url, **kwargs):
+        posts.append(kwargs["json"])
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+
+    _execute(SimpleNamespace(post=post), "http://styx.test", "agent",
+             SimpleNamespace(complete_structured=complete_structured), {
+                 "request_id": "r", "json_schema": schema, "timeout_s": timeout,
+                 "messages": [{"role": "system", "content": "reduce"},
+                              {"role": "user", "content": "test"}],
+             })
+    [result] = posts
+    return calls, result
+
+
+def test_corrects_string_with_real_hermes_parser(monkeypatch, caplog):
+    valid = '{"no_residue":true,"reason":"probe","residues":[]}'
+    calls, result = _run_reduction(monkeypatch, ['"private-response"', valid])
+    first, second = calls
+    assert first["timeout"] == 9 and second["timeout"] == 7
+    assert first["input"] == second["input"]
+    assert first["json_schema"] == second["json_schema"]
+    assert second["instructions"].startswith("reduce")
+    assert "exactly one JSON object" in second["instructions"]
+    assert "private-response" not in str(calls) + caplog.text + str(result)
+    assert "root=string" in caplog.text
+    assert result["status"] == "ok" and json.loads(result["text"]) == json.loads(valid)
+
+
+def test_invalid_twice_is_terminal_even_for_quoted_object(monkeypatch):
+    quoted = json.dumps('{"no_residue":true,"reason":"probe","residues":[]}')
+    calls, result = _run_reduction(monkeypatch, ["bad JSON", quoted])
+    assert len(calls) == 2
+    assert result == {"agent_id": "agent", "request_id": "r", "status": "invalid"}
+
+
+def test_reason_length_is_validated_again(monkeypatch, caplog):
+    def answer(length):
+        return json.dumps(dict(no_residue=True, reason="x" * length, residues=[]))
+
+    for evidence in (True, False):
+        caplog.clear()
+        calls, result = _run_reduction(monkeypatch, [answer(241), answer(240)], evidence=evidence)
+        assert len(calls) == 2 and result["status"] == "ok"
+        assert "root=object path=$.reason" in caplog.text
+    calls, result = _run_reduction(monkeypatch, [answer(240)])
+    assert len(calls) == 1 and result["status"] == "ok"
+
+
+def test_no_correction_for_unrelated_errors(monkeypatch):
+    for error, status in [(ValueError("configuration"), "invalid"), (TimeoutError(), "retry")]:
+        calls, result = _run_reduction(monkeypatch, [error])
+        assert len(calls) == 1 and result["status"] == status
+
+
+def test_no_correction_after_deadline(monkeypatch):
+    calls, result = _run_reduction(monkeypatch, ['"bad"'], timeout=3)
+    assert len(calls) == 1 and result["status"] == "invalid"
