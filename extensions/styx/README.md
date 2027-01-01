@@ -1,6 +1,8 @@
 # styx — OpenClaw plugin (TypeScript)
 
-Версия плагина в исходниках Styx v1.0.25 — **0.8.3**.
+Версия плагина в исходниках Styx v1.0.27 — **0.9.0**.
+
+При [включённом сне](../../docs/SLEEP.md) агент получает оценку нагрузки и может запросить консолидацию через `styx_request_sleep`. Продолжение использует внутреннее событие OpenClaw с привязкой к исходному назначению сеанса. Повторная настройка расписания не требуется.
 Требуется Node **>=24.16.0 <25 или >=26.1.0**; Node 22 и 25 не поддерживаются.
 
 OpenClaw plugin под `~/.openclaw/plugins/styx/`. Подключает Styx-core
@@ -70,7 +72,7 @@ extensions/styx/
 │   ├── client.ts          # HTTP клиент к styx-daemon (8788)
 │   ├── context-engine.ts  # assemble/commitTurn/compact/maintenance lifecycle
 │   ├── hooks/agent-end.ts # bounded message/tool projection helpers
-│   └── tools/             # 17 tools (recall/store/search_archive/...)
+│   └── tools/             # 18 tools (recall/store/search_archive/...)
 ├── skills/                # LLM runbook'и (мини-волна 26.6)
 │   ├── styx-capture/SKILL.md      # когда вызывать styx_store
 │   ├── styx-recall/SKILL.md       # когда explicit query (после automatic block)

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request, HTTPException
+import psycopg
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
 
+from styx import sleep
 from styx.http import registry
 from styx.http.auth import require_auth
 from styx.http.models import (
@@ -20,9 +23,10 @@ from styx.http.models import (
     CognitionReadySignalRequest,
     CognitionReadySignalResponse,
 )
+from styx.providers.memory import _coerce_session_id
 from styx.storage.cognition import (
-    CognitiveCommitConflict,
     CognitionPromptBudgetExceeded,
+    CognitiveCommitConflict,
     PredecessorNotReady,
     SnapshotReplayConflict,
 )
@@ -67,7 +71,7 @@ def observe(req: CognitionObserveRequest) -> CognitionObserveResponse:
 )
 def preturn(req: CognitionPreturnRequest, request: Request) -> CognitionPreturnResponse:
     session = registry.get(req.agent_id)
-    registry.note_activity(request, req.agent_id)
+    registry.note_activity(request, req.agent_id, entering=True, host_key=req.host_key)
     payload = req.model_dump(exclude={"agent_id"})
     try:
         result = session.core.cognition_preturn(**payload)
@@ -92,10 +96,12 @@ def preturn(req: CognitionPreturnRequest, request: Request) -> CognitionPreturnR
 )
 def commit(req: CognitionCommitRequest, request: Request) -> CognitionCommitResponse:
     session = registry.get(req.agent_id)
-    registry.note_activity(request, req.agent_id)
     payload = req.model_dump(exclude={"agent_id"})
     try:
         result = session.core.cognition_commit(**payload)
+        broker = request.app.state.host_model_broker
+        if request.app.state.config.sleep and broker and not result.get("duplicate"):
+            broker.wake(req.agent_id)
     except CognitiveCommitConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return CognitionCommitResponse.model_validate(result)
@@ -112,9 +118,7 @@ def claim_ready(req: CognitionReadyClaimRequest, request: Request) -> CognitionR
         # Leave autonomous events unleased until the agent wakes.
         return CognitionReadyClaimResponse()
     try:
-        result = session.core.cognition_ready_claim(
-            **req.model_dump(exclude={"agent_id"})
-        )
+        result = session.core.cognition_ready_claim(**req.model_dump(exclude={"agent_id"}))
     except ReadyEventBackpressure as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     return CognitionReadyClaimResponse.model_validate(result)
@@ -128,9 +132,7 @@ def claim_ready(req: CognitionReadyClaimRequest, request: Request) -> CognitionR
 def resolve_ready(req: CognitionReadyResolveRequest) -> CognitionReadyResolveResponse:
     session = registry.get(req.agent_id)
     try:
-        result = session.core.cognition_ready_resolve(
-            **req.model_dump(exclude={"agent_id"})
-        )
+        result = session.core.cognition_ready_resolve(**req.model_dump(exclude={"agent_id"}))
     except ReadyEventConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return CognitionReadyResolveResponse.model_validate(result)
@@ -144,9 +146,60 @@ def resolve_ready(req: CognitionReadyResolveRequest) -> CognitionReadyResolveRes
 def signal_ready(req: CognitionReadySignalRequest) -> CognitionReadySignalResponse:
     session = registry.get(req.agent_id)
     try:
-        result = session.core.cognition_ready_signal(
-            signal_generation=req.signal_generation
-        )
+        result = session.core.cognition_ready_signal(signal_generation=req.signal_generation)
     except ReadyEventBackpressure as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     return CognitionReadySignalResponse.model_validate(result)
+
+
+class SleepRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    agent_id: str = Field(min_length=1, max_length=256)
+    session_id: str = Field(min_length=1, max_length=256)
+    resume_intent: str = Field(min_length=1, max_length=500)
+    tool_event_id: str | None = Field(default=None, min_length=1, max_length=256)
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class SleepWake(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent_id: str = Field(min_length=1, max_length=256)
+    session_id: str = Field(min_length=1, max_length=256)
+    ticket: str = Field(pattern="^[0-9a-f]{32}$")
+
+
+@router.post("/sleep/request", dependencies=[Depends(require_auth)])
+def request_sleep(req: SleepRequest, request: Request):
+    config = request.app.state.config
+    if not config.sleep:
+        raise HTTPException(status_code=409, detail="sleep disabled")
+    registry.get(req.agent_id)
+    with psycopg.connect(config.database_url) as conn:
+        try:
+            ticket = sleep.request_sleep(
+                conn,
+                req.agent_id,
+                _coerce_session_id(req.session_id),
+                req.resume_intent,
+                tool_event_id=req.tool_event_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ticket": ticket, "status": "after_turn"}
+
+
+@router.post("/sleep/wake", dependencies=[Depends(require_auth)])
+def sleep_wake(req: SleepWake, request: Request):
+    # A pending wake can survive a daemon restart; do not require a live registry entry.
+    config = request.app.state.config
+    if not config.sleep:
+        return {"status": "cancelled"}
+    with psycopg.connect(config.database_url) as conn:
+        status = sleep.claim_wake(
+            conn,
+            req.agent_id,
+            _coerce_session_id(req.session_id),
+            req.ticket,
+            llm_timeout_s=config.llm_timeout_s,
+        )
+    return {"status": status}

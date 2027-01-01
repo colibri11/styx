@@ -32,7 +32,7 @@ def test_window_and_configuration(monkeypatch):
 
 
 def test_wake_survives_restart_and_is_local(migrated_db):
-    config = StyxConfig(database_url=migrated_db, sleep=SleepSchedule())
+    config = StyxConfig(database_url=migrated_db, sleep=SleepSchedule(idle_before_sleep_minutes=1))
     with psycopg.connect(migrated_db) as db:
         for a in ("a", "b"):
             db.execute(
@@ -43,7 +43,7 @@ def test_wake_survives_restart_and_is_local(migrated_db):
         assert phase(db, "a", config.sleep, NIGHT) == "sleep"
         mark_activity(db, "a", NIGHT)
     with psycopg.connect(migrated_db) as db:
-        later = NIGHT + timedelta(minutes=30)
+        later = NIGHT + timedelta(minutes=5)
         sleep_tick(db, config, now=later)
         assert phase(db, "a", config.sleep, NIGHT) == "awake"
         assert phase(db, "a", config.sleep, later) == "rest"
@@ -312,7 +312,8 @@ def test_http_wake_and_ready_event_pause(migrated_db, monkeypatch):
             pass
 
     with psycopg.connect(migrated_db) as db, TestClient(app) as client:
-        db.execute("INSERT INTO memories(agent_id,role,content,kind) VALUES('a','summary','test','note')")
+        # Keep a real dialogue job pending while checking the claim gate.
+        db.execute("INSERT INTO memories(agent_id,role,content,kind) VALUES('a','user','test','episode')")
         db.commit()
         sleep_tick(db, config, now=NIGHT)
         registry.register("a", Core())
@@ -385,3 +386,43 @@ def test_old_overlapping_windows_skip_committed_prefix(migrated_db):
             get_batch_state(db, "a")["last_message_created_at"]
             == (NIGHT + timedelta(seconds=1)).isoformat()
         )
+
+
+def test_cycle_finishes_after_admission_window_and_stays_finished(migrated_db):
+    config = StyxConfig(database_url=migrated_db, sleep=SleepSchedule())
+    with psycopg.connect(migrated_db) as db:
+        db.execute("INSERT INTO memories(agent_id,role,content,kind) VALUES('a','user','work','episode')")
+        db.commit()
+        start = NIGHT.replace(hour=4, minute=59)
+        sleep_tick(db, config, now=start)
+        assert phase(db, "a", config.sleep, start) == "sleep"
+        end = start + timedelta(minutes=2)
+        db.execute("UPDATE llm_tasks SET status='done', completed_at=%s", (end,))
+        db.commit()
+        sleep_tick(db, config, now=end, admit=False)
+        state = read_state(db,"a")
+        assert state["completed"] == start.date().isoformat()
+        assert state["last_wake"]["event"] == "sleep_completed"
+        assert "notify" not in state
+        assert phase(db, "a", config.sleep, end) == "rest"
+        sleep_tick(db, config, now=end + timedelta(seconds=2))
+        assert read_state(db,"a") == state
+
+
+def test_chunk_checkpoint_extends_sleep_but_a_stalled_job_does_not(migrated_db):
+    config = StyxConfig(database_url=migrated_db, sleep=SleepSchedule())
+    with psycopg.connect(migrated_db) as db:
+        db.execute("INSERT INTO memories(agent_id,role,content,kind) VALUES('a','user','work','episode')")
+        db.commit()
+        sleep_tick(db, config, now=NIGHT)
+        sleep_tick(db, config, now=NIGHT + timedelta(seconds=3))
+        db.execute("""UPDATE llm_tasks SET status='running', result='{"chunks":[{}]}'
+                      WHERE task_type='dialogue_batch_consolidation'""")
+        db.commit()
+        later = NIGHT + timedelta(minutes=11)
+        sleep_tick(db, config, now=later)
+        assert phase(db, "a", config.sleep, later) == "sleep"
+        sleep_tick(db, config, now=later + timedelta(minutes=11))
+        state = read_state(db, "a")
+        assert state["last_wake"]["event"] == "sleep_failed"
+        assert "through" not in state

@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import signal
 import sys
+import time
 
 import psycopg
 
@@ -236,9 +237,17 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
     if config.sleep:
         from styx.workers.sleep_cycle import sleep_tick
 
-        worker.register_periodic_task(
-            "sleep_cycle", interval_s=15, fn=lambda conn: sleep_tick(conn, config),
-        )
+        next_admission = 0.0
+
+        def _sleep_tick(conn) -> None:
+            nonlocal next_admission
+            now = time.monotonic()
+            admit = now >= next_admission
+            if admit:
+                next_admission = now + 15
+            sleep_tick(conn, config, admit=admit)
+
+        worker.register_periodic_task("sleep_cycle", interval_s=2, fn=_sleep_tick)
 
     if config.reinterpret_enabled:
         from styx.workers.handlers.reinterpret_merge import (

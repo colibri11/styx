@@ -51,6 +51,7 @@ class StyxMemoryProvider(MemoryProvider):
         self._agent_id: str | None = None
         self._tool_schemas: list[dict[str, Any]] = []
         self._hermes_home: str | None = None
+        self._sleep_session_id = ""
 
     # ── identity ────────────────────────────────────────────────────────
 
@@ -102,6 +103,7 @@ class StyxMemoryProvider(MemoryProvider):
             ) from exc
 
         self._agent_id = resp.get("agent_id") or agent_identity
+        self._sleep_session_id = session_id
         self._tool_schemas = resp.get("tools") or []
         # transport / pre_llm_call hook читают session через
         # _agent_session module-global (Q14 в design-doc).
@@ -132,6 +134,7 @@ class StyxMemoryProvider(MemoryProvider):
 
     def on_session_switch(self, new_session_id: str, **kwargs: Any) -> None:
         """Follow Hermes resume/reset/compression without borrowing sibling state."""
+        self._sleep_session_id = new_session_id
         if self._client is not None and self._agent_id and new_session_id:
             _agent_session.set_session(
                 self._agent_id, self._client, session_id=new_session_id,
@@ -305,12 +308,18 @@ class StyxMemoryProvider(MemoryProvider):
         # self._tool_schemas авторитетными config-схемами daemon'а для
         # поверхности модели.
         from styx.providers.memory import StyxMemoryCore
+        from styx.sleep import TOOL
 
-        return StyxMemoryCore(self._agent_id or "").get_tool_schemas()
+        return [*StyxMemoryCore(self._agent_id or "").get_tool_schemas(), TOOL]
 
     def handle_tool_call(
         self, tool_name: str, args: dict[str, Any], **kwargs: Any
     ) -> str:
+        if tool_name == "styx_request_sleep":
+            from styx_hermes.sleep import request_sleep
+
+            return request_sleep(self._client, self._agent_id, self._hermes_home,
+                                 self._sleep_session_id, args)
         if tool_name == "styx_search_archive":
             return self._handle_search_archive(args)
         if tool_name == "styx_reinterpret":

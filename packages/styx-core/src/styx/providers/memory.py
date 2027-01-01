@@ -31,7 +31,7 @@ import psycopg
 if TYPE_CHECKING:
     from styx.engine.store_routing import StoreRoutingConfig
 
-from styx import turn_state
+from styx import sleep, sleep_need, turn_state
 from styx.config import StyxConfig, load as load_config
 from styx.embedding import EmbeddingClient, EmbeddingError, make_embedding_client
 from styx.embedding_profiles import active_profile, lock_embedding_runtime
@@ -281,6 +281,10 @@ class StyxMemoryCore:
         hermes_home = kwargs.get("hermes_home")
 
         self._config = load_config(hermes_home)
+        if "sleep_schedule" in kwargs:
+            from dataclasses import replace
+
+            self._config = replace(self._config, sleep=kwargs["sleep_schedule"])
         self._session_id = _coerce_session_id(session_id)
         self._recall_config = _build_recall_config(self._config)
 
@@ -2599,6 +2603,7 @@ class StyxMemoryCore:
             from styx.engine.search_archive import SearchArchiveConfig
             archive_cfg = SearchArchiveConfig()
         return [
+            *([sleep.TOOL] if self._config is not None and self._config.sleep else []),
             {
                 "name": "styx_recall",
                 "description": (
@@ -3731,8 +3736,22 @@ class StyxMemoryCore:
                         value = (extra or {}).get(key)
                     if value not in (None, "", [], {}):
                         current_event[key] = value
+                need = None
+                vector = state.vector if state is not None else None
+                if self._config and self._config.sleep:
+                    rest = sleep.read_state(self._conn, self._agent_id, lock=True)
+                    need = sleep_need.project(
+                        self._conn, self._agent_id, rest, self._config.sleep,
+                        sleep.utcnow(), causes, target_session,
+                    )
+                    vector = sleep_need.modulate(vector, need)
+                    rest["previous_pressure"] = need["intensity"]
+                    if "resume_intent" in need:
+                        rest["last_wake"].pop("resume_intent", None)
+                        rest["wake_snapshot"] = str(snapshot_token)
+                    sleep.save_state(self._conn, self._agent_id, rest)
                 posture_projection = project_cognitive_posture(
-                    vector=state.vector if state is not None else None,
+                    vector=vector,
                     observed_at=state.at if state is not None else None,
                     confidence=state.confidence if state is not None else None,
                     raw_causes=list(causes),
@@ -3744,6 +3763,11 @@ class StyxMemoryCore:
                     dict(posture_projection.get("decision_policy", {}))
                     if posture_projection is not None else {}
                 )
+                if need is not None:
+                    posture["internal_needs"] = {"sleep": need}
+                    # Preserve verification, risk, evidence and user constraints.
+                    if need["intensity"] >= 0.5:
+                        posture["branch_budget"] = "one_primary"
                 if state is not None or posture:
                     affect = {
                         "state_id": state.id if state is not None else None,
@@ -3957,6 +3981,14 @@ class StyxMemoryCore:
                         ),
                     }
 
+                sleeping = False
+                if self._config and self._config.sleep:
+                    sleeping = sleep.on_commit(
+                        self._conn, self._agent_id, target_session, result.act_id, status,
+                        len(user_message) + len(assistant_response)
+                        + sum(len(str(a.get("content", ""))) for a in actions),
+                        actions, platform,
+                    )
                 if not self._queries.find_sync_turn_message_parts(host_key):
                     if user_message:
                         self._insert_message_parts(
@@ -3998,6 +4030,8 @@ class StyxMemoryCore:
                     memory_ids.append(str(memory_id))
                 line_version = current_line_version(self._conn, self._agent_id)
                 self._conn.commit()
+                if sleeping:
+                    turn_state.close(self._agent_id)
 
         return {
             "act_id": str(result.act_id),

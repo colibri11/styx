@@ -1081,6 +1081,12 @@ export class StyxHttpError extends Error {
 }
 
 export type StyxClient = {
+  requestSleep: (body: {
+    agent_id: string; session_id: string; resume_intent: string; tool_event_id: string; reason?: string;
+  }) => Promise<{ ticket: string; status: "after_turn" }>;
+  claimSleepWake: (body: {
+    agent_id: string; session_id: string; ticket: string;
+  }) => Promise<{ status: "waiting" | "cancelled" | "sleep_completed" | "sleep_failed" }>;
   // agent lifecycle
   agentInitialize: (
     body: AgentInitializeRequest,
@@ -1364,6 +1370,8 @@ export function createStyxClient(options: StyxClientOptions): StyxClient {
 
   return {
     // agent lifecycle
+    requestSleep: (body) => postCall("/sleep/request", body),
+    claimSleepWake: (body) => postCall("/sleep/wake", body),
     agentInitialize: (body) => postCall("/agent/initialize", body),
     // context lifecycle
     contextBootstrap: (body, options) => postCall("/context/bootstrap", body, options),

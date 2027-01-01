@@ -105,6 +105,7 @@ def context_bootstrap(req: ContextBootstrapRequest, request: Request) -> Context
     core.initialize(
         session_id=req.session_id or "",
         agent_identity=req.agent_id,
+        sleep_schedule=request.app.state.config.sleep,
     )
     registry.register(
         req.agent_id,

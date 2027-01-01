@@ -295,6 +295,21 @@ class StyxCoreClient:
             timeout=self._affect_timeout,
         )
 
+    def request_sleep(self, agent_id: str, session_id: str, resume_intent: str, reason: str | None):
+        return self._post(
+            "/sleep/request",
+            {"agent_id": agent_id, "session_id": session_id, "resume_intent": resume_intent, "reason": reason},
+        )
+
+    def claim_sleep_wake(self, agent_id: str, session_id: str, ticket: str):
+        return self._post(
+            "/sleep/wake", {"agent_id": agent_id, "session_id": session_id, "ticket": ticket}
+        )
+
+    def wake_client(self):
+        # Polling may outlive the turn's MemoryProvider and its HTTP connection.
+        return StyxCoreClient(self._base_url, self._token, social_token="")
+
     def cognition_ready_claim(
         self,
         agent_id: str,

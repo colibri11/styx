@@ -46,6 +46,9 @@ def register(ctx) -> None:
         "(api_mode='chat_completions'+'codex_responses')"
     )
 
+    from styx_hermes.sleep import bind_host
+
+    bind_host(ctx)
     routed = register_tasks(ctx)
 
     def pre_llm_call(**kwargs):

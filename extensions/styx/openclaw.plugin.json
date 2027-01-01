@@ -2,7 +2,7 @@
   "id": "styx",
   "name": "Styx",
   "description": "Self-hosted memory/context subsystem with fenced cognitive-continuity envelopes, structural memory and knowledge graph over styx-core.",
-  "version": "0.8.3",
+  "version": "0.9.0",
   "kind": "context-engine",
   "activation": {
     "onStartup": true
@@ -26,7 +26,8 @@
       "styx_analytics",
       "styx_explain",
       "styx_confirm_usage",
-      "styx_link"
+      "styx_link",
+      "styx_request_sleep"
     ]
   },
   "configSchema": {

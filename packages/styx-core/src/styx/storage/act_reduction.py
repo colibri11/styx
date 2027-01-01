@@ -76,7 +76,7 @@ _CAUSE_STATUSES = frozenset({"unknown", "active", "resolved", "superseded"})
 _POSTURE_KEYS = frozenset({
     "attention_order", "verification_depth", "branch_budget",
     "ambiguity_handling", "closure_threshold", "constraint_priority",
-    "posture_conflicts",
+    "posture_conflicts", "internal_needs",
 })
 _FRESHNESS_KEYS = frozenset({
     "fresh", "predecessor_found", "predecessor_act_id",
@@ -509,6 +509,39 @@ def _snapshot_uuid_list(value: Any, *, limit: int) -> list[str]:
     return result
 
 
+def _validate_internal_needs(value: Any) -> None:
+    # Session, ticket, deadlines and database coordinates must stay on the
+    # scheduler side of the frozen model-visible snapshot.
+    if not isinstance(value, dict) or set(value) != {"sleep"}:
+        raise ActReductionConflict("unexpected internal needs")
+    need = value["sleep"]
+    required = {"intensity", "trend", "causes", "recovery", "preferred_activity"}
+    if (not isinstance(need, dict) or not required.issubset(need)
+            or set(need) - required - {"last_sleep", "resume_intent"}):
+        raise ActReductionConflict("unexpected sleep coordinates")
+    def fraction(n: Any) -> bool:
+        return type(n) in (int, float) and 0 <= n <= 1
+
+    if not (
+        fraction(need["intensity"])
+        and (need["recovery"] is None or fraction(need["recovery"]))
+        and need["trend"] in ("rising", "steady", "falling")
+        and need["preferred_activity"] in ("normal", "finish_current", "rest")
+        and isinstance(need["causes"], list) and len(need["causes"]) <= 5
+        and all(isinstance(c, str) and len(c) <= 64 for c in need["causes"])
+        and isinstance(need.get("resume_intent", ""), str)
+        and len(need.get("resume_intent", "")) <= 500
+    ):
+        raise ActReductionConflict("invalid sleep need")
+    if "last_sleep" in need:
+        last = need["last_sleep"]
+        if not (isinstance(last, dict) and set(last) == {"event", "duration_seconds", "recovery"}
+                and last["event"] in ("sleep_completed", "sleep_failed", "sleep_interrupted")
+                and type(last["duration_seconds"]) is int and last["duration_seconds"] >= 0
+                and fraction(last["recovery"])):
+            raise ActReductionConflict("invalid last sleep")
+
+
 def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and project the exact continuity envelope shown to the model.
 
@@ -589,6 +622,8 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ActReductionConflict("continuity_freshness fields do not match allowlist")
     if not isinstance(posture, dict) or set(posture) - _POSTURE_KEYS:
         raise ActReductionConflict("cognitive_posture fields do not match allowlist")
+    if "internal_needs" in posture:
+        _validate_internal_needs(posture["internal_needs"])
     if not isinstance(observations, list) or len(observations) > MAX_SNAPSHOT_PRESENTED:
         raise ActReductionConflict("observations is not bounded")
     if not isinstance(traces, list) or len(traces) > MAX_SNAPSHOT_TRACES:

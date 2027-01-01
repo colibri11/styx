@@ -1,13 +1,13 @@
 // Styx — OpenClaw plugin entry (волна 26 Phase D).
 //
-// Регистрирует ContextEngine + 16 LLM tools (`contracts.tools` в
+// Регистрирует ContextEngine + 18 LLM tools (`contracts.tools` в
 // manifest matches). Конфигурация — `daemonUrl`, `httpToken`,
 // `agentMapping`, `requestTimeoutMs`, `logging`, `ownsCompaction`.
 //
 // Tool factories импортируются eagerly (`./src/tools/index.js`),
 // но их implementation модули (*-impl.ts) лениво подгружаются внутри
 // первого `execute` через `import()` — minimum cold-start cost для
-// runtime'а который перебирает 16 factories при load.
+// runtime'а который перебирает 18 factories при load.
 
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import type { OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
@@ -36,6 +36,7 @@ import {
   createStoreTool,
   type StyxToolFactoryParams,
 } from "./src/tools/index.js";
+import { createSleepTool } from "./src/tools/sleep.js";
 
 type PluginConfig = {
   daemonUrl?: string;
@@ -71,7 +72,7 @@ export default definePluginEntry({
     const ownsCompaction = cfg.ownsCompaction ?? true;
 
     logger.info?.(
-      `[styx] registering context engine + 17 tools (daemon=${cfg.daemonUrl ?? "http://127.0.0.1:8788"}, ownsCompaction=${ownsCompaction})`,
+      `[styx] registering context engine + 18 tools (daemon=${cfg.daemonUrl ?? "http://127.0.0.1:8788"}, ownsCompaction=${ownsCompaction})`,
     );
 
     const registerCE = (api as unknown as {
@@ -145,6 +146,9 @@ export default definePluginEntry({
       resolveAgentId: resolve,
     });
 
+    registerTool((tc) => createSleepTool(baseParams(tc), api.runtime?.system), {
+      names: ["styx_request_sleep"],
+    });
     registerTool((tc) => createStoreTool(baseParams(tc)), {
       names: ["styx_store"],
     });

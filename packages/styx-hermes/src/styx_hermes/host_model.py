@@ -69,11 +69,13 @@ def start_for_turn(llm, session_id: str, *, routed: bool = True) -> None:
 def _poll(key: tuple[str, str, str], llm, token: str, routed: bool = True,
           *, standalone: bool = False) -> None:
     home, agent_id, base_url = key
+    from styx_hermes.sleep import keep_executor
+
     refused = False
     try:
         with requests.Session() as client:
             client.headers["X-Styx-Model-Token"] = token
-            while standalone or _agent_session.has_binding(home, agent_id, base_url):
+            while standalone or _agent_session.has_binding(home, agent_id, base_url) or keep_executor(key):
                 try:
                     response = client.post(
                         f"{base_url}/model/host/claim", json={"agent_id": agent_id},

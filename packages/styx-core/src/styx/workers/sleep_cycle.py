@@ -1,8 +1,9 @@
-"""Nightly work. Each agent has an independent civil night and durable cursor."""
+"""Scheduled and voluntary consolidation with an interruptible, durable cursor."""
 
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from datetime import datetime, timedelta
 
 from styx import sleep
@@ -36,24 +37,41 @@ def _admit(conn, config, agent, now):
     # Commit admission separately. The foreground never waits on the state
     # row while the scheduler scans memories or applies proposals.
     state = sleep.read_state(conn, agent, lock=True)
+    if state.get("cycle"):
+        cycle = state["cycle"]
+        # Bound stalls (including a lost host) independently of window length.
+        last = cycle["progress_at"]
+        if sleep.stalled(conn, agent, cycle, now, config.llm_timeout_s):
+            sleep.finish(conn, agent, state, now, "sleep_failed")
+            sleep.save_state(conn, agent, state)
+            return False
+        if last != cycle["progress_at"]:
+            sleep.save_state(conn, agent, state)
+        return sleep.phase(conn, agent, config.sleep, now, state=state) == "sleep"
     night = config.sleep.night(now)
     if not night or state.get("interrupted") == night or state.get("completed") == night:
         return False
+    if any(sleep.is_pending(state, k, now) for k in ("request", "notify")):
+        return False
     if sleep.phase(conn, agent, config.sleep, now, state=state) == "awake":
         return False
-    if state.get("night") != night:
-        state["night"] = night
-        if not state.get("through"):
-            start = now - timedelta(days=config.memory_consolidation_config().window_days)
-            if state.get("coverage_start"):
-                start = min(start, datetime.fromisoformat(state["coverage_start"]))
-            state["coverage_start"] = start.isoformat()
-        sleep.save_state(conn, agent, state)
+    state["night"] = night
+    sleep.begin(state, night, now)
+    sleep.save_state(conn, agent, state)
     return True
 
 
 def _advance(conn, config, agent, now, state):
-    night = state["night"]
+    cycle = state["cycle"]
+    night = cycle["id"]
+    if not state.get("through"):
+        start = now - timedelta(days=config.memory_consolidation_config().window_days)
+        state["coverage_start"] = min(start, datetime.fromisoformat(state["coverage_start"])).isoformat()
+    if sleep.record_progress(conn, agent, cycle, now):
+        # A failed plan must be rebuilt from the last *completed* cursor.
+        state.pop("planned_until", None)
+        sleep.finish(conn, agent, state, now, "sleep_failed")
+        return
     # An interrupted night may have completed proposals awaiting publication.
     if config.reinterpret_enabled:
         run_reinterpret_apply_sweep(conn, only_agent=agent, now=now)
@@ -95,7 +113,8 @@ def _advance(conn, config, agent, now, state):
             return
         state["through"] = now.isoformat()
         state.pop("coverage_start", None)
-    if config.causal_forgetting_enabled:
+    # Keep time-based maintenance once per scheduled night, never per nap.
+    if "ticket" not in cycle and config.causal_forgetting_enabled:
         result = run_causal_forgetting_sweep(
             conn,
             config=config.causal_forgetting_config(),
@@ -104,29 +123,36 @@ def _advance(conn, config, agent, now, state):
         )
         if result.errors:
             raise RuntimeError("nightly forgetting failed")
-    if config.relation_decay_enabled:
+    if "ticket" not in cycle and config.relation_decay_enabled:
         run_relation_decay(
             conn,
             only_agent=agent,
             decay_rate=config.relation_decay_rate,
             idle_threshold_days=config.relation_decay_idle_days,
         )
-    state["completed"] = night
+    sleep.finish(conn, agent, state, now, "sleep_completed")
 
 
 class _Interrupted(Exception):
     """Wake-up wins over an uncommitted plan."""
 
 
-def sleep_tick(conn, config: StyxConfig, *, now: datetime | None = None):
-    if not config.sleep or not config.sleep.night(now or sleep.utcnow()):
+def sleep_tick(conn, config: StyxConfig, *, now: datetime | None = None, admit: bool = True):
+    if not config.sleep:
         return
-    agents = list_subject_agents(conn)
+    moment = now or sleep.utcnow()
+    # Frequent checks outside the admission window only scan the small state table.
+    agents = {
+        r[0]
+        for r in conn.execute(
+            "SELECT substr(key,7) FROM consolidation_state WHERE key LIKE 'sleep:%%' AND value ? 'cycle'"
+        )
+    }
+    if admit and config.sleep.night(moment):
+        agents.update(list_subject_agents(conn))
     conn.commit()
-    for agent in agents:
+    for agent in sorted(agents):
         moment = now or sleep.utcnow()
-        if not config.sleep.night(moment):
-            break
         try:
             with conn.transaction():
                 if not _admit(conn, config, agent, moment):
@@ -137,14 +163,9 @@ def sleep_tick(conn, config: StyxConfig, *, now: datetime | None = None):
                 ).fetchone()[0]:
                     continue
                 before = sleep.read_state(conn, agent)
-                night = config.sleep.night(moment)
-                if (
-                    before.get("completed") == night
-                    or before.get("night") != night
-                    or sleep.phase(conn, agent, config.sleep, moment, state=before) != "sleep"
-                ):
+                if sleep.phase(conn, agent, config.sleep, moment, state=before) != "sleep":
                     continue
-                state = before.copy()
+                state = deepcopy(before)
                 _advance(conn, config, agent, moment, state)
                 current = sleep.read_state(conn, agent, lock=True)
                 if (

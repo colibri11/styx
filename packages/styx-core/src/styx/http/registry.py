@@ -91,12 +91,17 @@ def reset_all() -> None:
         _REGISTRY.clear()
 
 
-def note_activity(request: Request, agent_id: str) -> None:
+def note_activity(request: Request, agent_id: str, *, entering: bool = False, host_key: str | None = None) -> None:
     """Called only after authentication and registry lookup. Never wait for inference."""
     config = request.app.state.config
     if config.sleep:
         with psycopg.connect(config.database_url) as conn:
-            sleep.mark_activity(conn, agent_id)
+            if host_key and conn.execute(
+                "SELECT 1 FROM cognitive_snapshots WHERE agent_id=%s AND host_key=%s AND response_payload IS NOT NULL",
+                (agent_id, host_key),
+            ).fetchone():
+                return
+            sleep.mark_activity(conn, agent_id, entering=entering)
         broker = request.app.state.host_model_broker
         if broker:
             broker.wake(agent_id)

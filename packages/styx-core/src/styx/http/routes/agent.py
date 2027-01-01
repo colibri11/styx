@@ -50,6 +50,7 @@ def initialize(req: InitializeRequest, request: Request) -> InitializeResponse:
     core.initialize(
         session_id=req.session_id or "",
         agent_identity=req.agent_id,
+        sleep_schedule=request.app.state.config.sleep,
         platform=req.platform,
         model=req.model,
     )
