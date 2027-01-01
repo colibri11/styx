@@ -1,9 +1,13 @@
 # styx-hermes
 
-Версия пакета: **1.10.0**, совместно с `styx-core 1.12.0`.
-Репозиторный релиз: [`v1.0.27`](https://github.com/colibri11/styx/releases/tag/v1.0.27).
+Версия пакета: **1.11.0**, совместно с `styx-core 1.13.0`.
+Версия исходников v1.0.28. Предыдущий выпуск [`v1.0.27`](https://github.com/colibri11/styx/releases/tag/v1.0.27).
 Адаптер проверен с Hermes Agent **v1.1.2**; при смене host-версии нужен
 повторный drift-check.
+
+[Память об объектах мира](../../docs/WORLD.md) поступает в текущий ход и в
+штатный механизм сжатия Hermes. Команда `styx-hermes-import` проверяет
+исходный профиль локально. Отправка в Styx требует флага `--apply`.
 
 [Выбор модели по типу задачи и ночной исполнитель](https://github.com/colibri11/styx/blob/v1.0.27/docs/SLEEP.md).
 Слоты наследуют `auxiliary.styx_memory`. Команда `styx-hermes-executor`

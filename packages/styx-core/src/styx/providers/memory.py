@@ -3590,6 +3590,7 @@ class StyxMemoryCore:
                 log.warning("cognition_preturn recall embed unavailable: %s", exc)
 
         from styx.storage.cognition import (
+            MAX_TRACES,
             PredecessorNotReady,
             build_system_prompt_addition,
             complete_snapshot_response,
@@ -3691,6 +3692,17 @@ class StyxMemoryCore:
                     self._conn, self._agent_id, query_vector,
                     limit=(self._config.cognition_recall_limit if self._config else 8),
                 )
+                from styx.storage.world import reconstruct
+
+                objects, relevant, focus = reconstruct(
+                    self._conn, self._agent_id, target_session, effective_query, vector=query_vector,
+                )
+                if relevant:
+                    by_id = {}
+                    for trace in [*relevant, *traces]:
+                        by_id.setdefault(trace["memory_id"], trace)
+                    limit = self._config.cognition_recall_limit if self._config else 8
+                    traces = list(by_id.values())[:min(max(1, limit), MAX_TRACES)]
                 snapshot_token = record_snapshot(
                     self._conn, self._agent_id, snapshot_token, will["line_version"],
                     session_id=target_session,
@@ -3746,10 +3758,6 @@ class StyxMemoryCore:
                     )
                     vector = sleep_need.modulate(vector, need)
                     rest["previous_pressure"] = need["intensity"]
-                    if "resume_intent" in need:
-                        rest["last_wake"].pop("resume_intent", None)
-                        rest["wake_snapshot"] = str(snapshot_token)
-                    sleep.save_state(self._conn, self._agent_id, rest)
                 posture_projection = project_cognitive_posture(
                     vector=vector,
                     observed_at=state.at if state is not None else None,
@@ -3789,11 +3797,25 @@ class StyxMemoryCore:
                     traces=traces,
                     continuity_freshness=freshness,
                     prompt_max_chars=prompt_max_chars,
+                    world_context=objects,
                 )
+                shown = json.loads(prompt.split("\n", 2)[1])
+                if need is not None:
+                    if "resume_intent" in shown["cognitive_posture"].get("internal_needs", {}).get("sleep", {}):
+                        rest["last_wake"].pop("resume_intent", None)
+                        rest["wake_snapshot"] = str(snapshot_token)
+                    sleep.save_state(self._conn, self._agent_id, rest)
+                if focus:
+                    visible = {item["name"] for item in shown.get("world_context", [])}
+                    self._conn.execute(
+                        "UPDATE cognitive_snapshots SET world_focus=%s WHERE token=%s AND agent_id=%s",
+                        ([oid for oid, obj in zip(focus, objects, strict=True) if oid and obj["name"] in visible],
+                         snapshot_token, self._agent_id),
+                    )
                 public_will = {
                     key: value for key, value in will.items() if key != "embedding"
                 }
-                delivered = json.loads(prompt.split("\n", 2)[1])["technical_projection"]
+                delivered = shown["technical_projection"]
                 public_will["diagnostics"] = {
                     **will.get("diagnostics", {}),
                     "carrier_in_prompt": bool(delivered["carrier_text"]),
@@ -4049,9 +4071,8 @@ class StyxMemoryCore:
             ),
         }
 
-    # -- scoped social evidence (wave 42) -------------------------------
-
-    def _social_write(self, operation: str, function: Any, /, **kwargs: Any) -> dict[str, Any]:
+    def agent_transaction(self, operation: str, function: Any, /, **kwargs: Any) -> Any:
+        """Run a storage operation on this agent's serialized, rollback-guarded connection."""
         if self._conn is None:
             raise RuntimeError(f"{operation} called before initialize")
         with self._write_lock:
@@ -4062,15 +4083,17 @@ class StyxMemoryCore:
                 self._conn.commit()
                 return result
 
+    # -- scoped social evidence (wave 42) -------------------------------
+
     def social_create_actor(self, *, principal_id: str, **data: Any) -> dict[str, Any]:
         from styx.storage.social import create_actor
-        return self._social_write("social_create_actor", create_actor, principal_id=principal_id, **data)
+        return self.agent_transaction("social_create_actor", create_actor, principal_id=principal_id, **data)
 
     def social_create_scope(
         self, *, principal_id: str, **data: Any
     ) -> dict[str, Any]:
         from styx.storage.social import create_scope
-        return self._social_write(
+        return self.agent_transaction(
             "social_create_scope", create_scope, principal_id=principal_id, **data
         )
 
@@ -4078,7 +4101,7 @@ class StyxMemoryCore:
         self, *, principal_id: str, **data: Any
     ) -> dict[str, Any]:
         from styx.storage.social import create_encounter
-        return self._social_write(
+        return self.agent_transaction(
             "social_create_encounter", create_encounter,
             principal_id=principal_id, **data,
         )
@@ -4087,7 +4110,7 @@ class StyxMemoryCore:
         self, *, principal_id: str, **data: Any
     ) -> dict[str, Any]:
         from styx.storage.social import create_attestation
-        return self._social_write(
+        return self.agent_transaction(
             "social_create_attestation", create_attestation,
             principal_id=principal_id, **data,
         )
@@ -4096,7 +4119,7 @@ class StyxMemoryCore:
         self, *, principal_id: str, scope_id: str
     ) -> dict[str, Any]:
         from styx.storage.social import dissolve_scope
-        return self._social_write(
+        return self.agent_transaction(
             "social_dissolve_scope", dissolve_scope,
             principal_id=principal_id, scope_id=scope_id,
         )
@@ -4105,7 +4128,7 @@ class StyxMemoryCore:
         self, *, principal_id: str, **data: Any
     ) -> dict[str, Any]:
         from styx.storage.social import create_grant
-        return self._social_write(
+        return self.agent_transaction(
             "social_create_grant", create_grant, principal_id=principal_id, **data
         )
 
@@ -4113,7 +4136,7 @@ class StyxMemoryCore:
         self, *, principal_id: str, revocation_key: str, grant_id: str
     ) -> dict[str, Any]:
         from styx.storage.social import revoke_grant
-        return self._social_write(
+        return self.agent_transaction(
             "social_revoke_grant",
             revoke_grant,
             principal_id=principal_id,
@@ -4125,7 +4148,7 @@ class StyxMemoryCore:
         self, *, principal_id: str, **data: Any
     ) -> dict[str, Any]:
         from styx.storage.social import deliver_evidence
-        return self._social_write(
+        return self.agent_transaction(
             "social_deliver", deliver_evidence,
             principal_id=principal_id,
             pending_cap=(self._config.cognition_observation_pending_cap if self._config else 1024),

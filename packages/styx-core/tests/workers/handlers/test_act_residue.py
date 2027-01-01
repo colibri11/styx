@@ -944,3 +944,18 @@ def test_retry_sweep_reconciles_pending_ledger_with_failed_sole_task(
         # transaction rolled back; the sweeper folds it into the ledger before
         # creating attempt 2 so repeated hard crashes cannot reset the budget.
         assert cur.fetchone() == ("pending", 1, "pending", 2)
+
+
+def test_world_tags_survive_worker_without_becoming_new_evidence(monkeypatch):
+    raw = _raw_input(uuid.uuid4())
+    calls = _install_storage(monkeypatch, raw)
+    hint = {"name": "Hermes", "kind": "system", "aspect": "expectation", "origin": "reported"}
+    response = _residue_response(content="Hermes должен сохранить ход работы.", world=[hint])
+    create_act_residue_handler()(_task(_payload(raw)), _ctx(_ScriptedLlm(response)))
+    stored = calls["apply"][0][1]["residues"][0]
+    assert stored["world"] == [hint]
+    assert stored["evidence_refs"] == response["residues"][0]["evidence_refs"]
+    _, coordinates = _project_input(raw, agent_id="agent-a", act_id=uuid.UUID(raw["act_id"]))
+    for invalid in [[hint] * 5, [{"agent_id":"foreign", **hint}], [{**hint, "origin":"certified"}]]:
+        with pytest.raises(ValueError):
+            _validate_response(_residue_response(world=invalid), coordinates)

@@ -130,6 +130,9 @@ def _advance(conn, config, agent, now, state):
             decay_rate=config.relation_decay_rate,
             idle_threshold_days=config.relation_decay_idle_days,
         )
+    from styx.storage.world import backfill
+
+    backfill(conn, agent)
     sleep.finish(conn, agent, state, now, "sleep_completed")
 
 

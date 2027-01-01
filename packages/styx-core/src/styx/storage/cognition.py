@@ -1198,6 +1198,7 @@ def build_system_prompt_addition(
     traces: Sequence[dict[str, Any]],
     continuity_freshness: dict[str, Any] | None = None,
     prompt_max_chars: int | None = None,
+    world_context: Sequence[dict[str, Any]] = (),
 ) -> str:
     """Render an allowlisted envelope without ever slicing a causal carrier.
 
@@ -1309,8 +1310,27 @@ def build_system_prompt_addition(
         "reconstructed_subjective_traces": safe_traces,
     }
 
+    def _encoded(value: dict[str, Any]) -> str:
+        return canonical_json(value).replace("<", "\\u003c").replace(">", "\\u003e")
+
     def _render(value: dict[str, Any]) -> str:
-        return opening + canonical_json(value) + closing
+        return opening + _encoded(value) + closing
+
+    if world_context:
+        from styx.engine.world import fit_world
+
+        # Reserve room for the most relevant supported view. Do not let optional
+        # object data evict the carrier, posture, observations or its own support.
+        for count in range(len(safe_traces), -1, -1):
+            selected = safe_traces[:count]
+            fitted = fit_world(world_context, selected)
+            if not fitted:
+                continue
+            enriched = _render({
+                **payload, "world_context": fitted, "reconstructed_subjective_traces": selected,
+            })
+            if len(enriched) <= max_chars:
+                return enriched
 
     prompt = _render(payload)
     if len(prompt) <= max_chars:
@@ -1324,7 +1344,7 @@ def build_system_prompt_addition(
     if len(prompt) <= max_chars:
         remaining = max_chars - len(prompt)
         for trace in safe_traces:
-            size = len(canonical_json(trace)) + (1 if fitted_traces else 0)
+            size = len(_encoded(trace)) + (1 if fitted_traces else 0)
             if size > remaining:
                 continue
             fitted_traces.append(trace)

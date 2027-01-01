@@ -401,6 +401,11 @@ def apply_causal_transform(
                 target_hash, node_kind, operation_id,
             ),
         )
+        # Resolve names while the source is still active. The replacement
+        # keeps the observer's identity only if its own text mentions it.
+        from styx.storage.world import index_trace
+
+        index_trace(conn, agent_id, target_id, safe_content, "updated_belief")
         if plan.close_edge_ids:
             cur.execute(
                 "UPDATE memory_lineage SET valid_to_line_version=%s "

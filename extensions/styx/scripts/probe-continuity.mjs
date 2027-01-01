@@ -1,5 +1,6 @@
 // Test bridge pinned to the installed OpenClaw distribution. No network calls.
 import { readdirSync } from "node:fs";
+import { registerHooks } from "node:module";
 import assert from "node:assert/strict";
 import { createInterface } from "node:readline";
 import { createStyxContextEngine } from "../dist/src/context-engine.js";
@@ -49,8 +50,32 @@ const fallback = await prepare({ ...options, modelId: "fallback" });
 assert.equal(fallback.systemPrompt, prepared.systemPrompt);
 assert.equal(preturns, 2);
 const guardFile = readdirSync(dist).find(name => /^attempt-system-prompt-prepare-.*\.mjs$/.test(name));
-const guards = await import(new URL(guardFile, dist));
-const install = Object.values(guards).find(fn => fn.name === "installEmbeddedAttemptContextGuards");
+async function loadContextGuard() {
+  if (guardFile) {
+    const guards = await import(new URL(guardFile, dist));
+    return Object.values(guards).find(fn => fn.name === "installEmbeddedAttemptContextGuards");
+  }
+  // The 2026.12.23 SDK bundles the same guard inside the attempt module.
+  // Expose it only in this offline test process. Leave the installed files intact.
+  const attemptFile = readdirSync(dist).find(name => /^attempt-[\w-]{8}\.mjs$/.test(name));
+  assert.ok(attemptFile, "OpenClaw attempt bundle not found");
+  const target = new URL(attemptFile + "?styx-probe", dist).href;
+  const hook = registerHooks({
+    load(url, context, next) {
+      const result = next(url, context);
+      if (url !== target) return result;
+      const source = Buffer.from(result.source).toString("utf8");
+      assert.ok(source.includes("function installEmbeddedAttemptContextGuards("));
+      return { ...result, source: source + "\nexport { installEmbeddedAttemptContextGuards };\n" };
+    },
+  });
+  try {
+    return (await import(target)).installEmbeddedAttemptContextGuards;
+  } finally {
+    hook.deregister();
+  }
+}
+const install = await loadContextGuard();
 let midTurn = 0;
 const runner = { state: { tools: [] } };
 const hook = install({

@@ -20,6 +20,7 @@ _STYX_DROP_STMTS = [
     "DROP FUNCTION IF EXISTS styx_queue_embedding_source(text,text,uuid,text,integer,timestamptz)",
     "DROP TABLE IF EXISTS embedding_shadow_vectors, embedding_migration_queue, embedding_migrations, embedding_active_profiles",
     # Scoped social evidence (wave 42), child ledgers before actors/scopes.
+    "DROP TABLE IF EXISTS world_profile_notes, world_profile, world_revisions, world_indexed, world_evidence, world_objects CASCADE",
     "DROP TABLE IF EXISTS social_delivery_receipts CASCADE",
     "DROP TABLE IF EXISTS social_grant_operations CASCADE",
     "DROP TABLE IF EXISTS social_scope_operations CASCADE",

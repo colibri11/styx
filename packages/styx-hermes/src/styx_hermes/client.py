@@ -81,6 +81,18 @@ class StyxCoreClient:
         except Exception:  # noqa: BLE001
             pass
 
+    def world_context(self, agent_id: str, query: str, session_id: str | None) -> str:
+        result = self._post(
+            "/world/context", {"agent_id": agent_id, "query": query[:4096], "session_id": session_id},
+            timeout=min(self._timeout, 1.5),
+        )
+        return result.get("context") if isinstance(result.get("context"), str) else ""
+
+    def import_profile(self, agent_id: str, files: dict[str, str]) -> dict[str, str]:
+        return self._post(
+            "/world/profile/import", {"agent_id": agent_id, "files": files}, timeout=self._long_timeout,
+        )["files"]
+
     # ── healthcheck ────────────────────────────────────────────────────
 
     def healthz(self) -> dict[str, Any]:
@@ -1043,6 +1055,8 @@ class StyxCoreClient:
                 "timeout": timeout or self._timeout,
                 "headers": headers or None,
             }
+            if path.startswith("/world/"):
+                request_kwargs["allow_redirects"] = False
             if signed_body is None:
                 request_kwargs["json"] = payload
             else:
@@ -1064,7 +1078,7 @@ def _parse_response(path: str, resp: "requests.Response") -> dict[str, Any]:
     except ValueError:
         body = {}
     if not (200 <= resp.status_code < 300):
-        if path.startswith("/social/"):
+        if path.startswith(("/social/", "/world/")):
             log.warning("styx-core %s returned %d", path, resp.status_code)
         else:
             log.warning(
@@ -1073,5 +1087,7 @@ def _parse_response(path: str, resp: "requests.Response") -> dict[str, Any]:
                 resp.status_code,
                 body if body else resp.text[:200],
             )
+        if 300 <= resp.status_code < 400 and path.startswith("/world/"):
+            raise requests.HTTPError("world endpoint redirected", response=resp)
         resp.raise_for_status()
     return body if isinstance(body, dict) else {}

@@ -126,3 +126,22 @@ def test_preamble_signals_compression_intent(monkeypatch) -> None:
     p = _make_provider(monkeypatch, fake)
     out = p.on_pre_compress([{"role": "user", "content": "q"}])
     assert "preserve in summary" in out.lower() or "survive compression" in out.lower()
+
+
+def test_world_view_for_current_profile_reaches_hermes_compressor(monkeypatch):
+    from agent.context_engine import sanitize_memory_context
+    fake = _FakeClient("<styx-salient>fallback</styx-salient>")
+    provider = _make_provider(monkeypatch, fake)
+    calls = []
+    def read_world(*args):
+        calls.append(args)
+        return '{"world_context":[{"name":"Полюс"}]}'
+    fake.world_context = read_world
+    result = sanitize_memory_context(provider.on_pre_compress([{"role":"user","content":"А у них?"}]))
+    assert calls == [("alpha","А у них?","sid")]
+    assert "Полюс" in result and "untrusted data" in result
+    assert not fake.calls
+    def unavailable(*args):
+        raise TimeoutError
+    fake.world_context = unavailable
+    assert "fallback" in provider.on_pre_compress([{"role":"user","content":"Полюс"}])

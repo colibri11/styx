@@ -168,6 +168,23 @@ mixed-version deployment. Hermes/OpenClaw используют fallback толь
 HTTP `404` от соответствующего cognition endpoint; timeout, `401`, `422` или
 `5xx` являются fail-open ошибкой текущего вызова и не запускают второй writer.
 
+## Объекты мира одного агента
+
+Все четыре метода используют обычную авторизацию daemon и требуют инициализированный
+`agent_id`. Доверенный клиент daemon сам выбирает этот идентификатор.
+Ограничивайте доступ к daemon согласно границам доверия установки.
+
+| POST | Дополнительные поля JSON | Результат |
+|---|---|---|
+| `/world/context` | `query` и необязательный `session_id` | `context` содержит строку JSON до 4000 символов или пустую строку. Снимок хода и аренда наблюдений не создаются. |
+| `/world/profile/import` | `files`, словарь из `SOUL.md`, `USER.md` или `MEMORY.md` с текстом | `files` со статусами `imported` или `duplicate`. Иной текст по существующему имени отклоняет всю транзакцию. |
+| `/world/objects` | `query` | `objects` с локальными UUID, именами и максимум 64 активными основаниями на объект |
+| `/world/revise` | `operation=merge`, `source_id`, `target_id` либо `operation=split`, `source_id`, `name`, `memory_ids` | `revision`, `target_id` и число `moved` |
+
+Пример и правила интерпретации необязательного `world_context` в `/cognition/preturn`
+приведены в [описании памяти об объектах](WORLD.md). Ошибки формата возвращают 422,
+конфликт с текущими данными возвращает 409. В ответе ошибки текст профиля отсутствует.
+
 ## Scoped social evidence
 
 Social ledger отделён от subjective memory и knowledge graph. Actor обозначает

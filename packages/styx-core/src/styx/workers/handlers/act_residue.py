@@ -19,6 +19,7 @@ from typing import Any
 from styx.embedding import EmbeddingError
 from styx.host_model import HostModelUnavailable, HostOutputNotJson, HostOutputRejected
 from styx.llm import OllamaTerminalError, OllamaTransientError
+from styx.engine.world import HINTS, Hint, visible_world
 from styx.storage.act_reduction import (
     ACT_RESIDUE_TASK_TYPE,
     ActReductionDependencyPending,
@@ -49,7 +50,7 @@ MAX_CHANNEL_TEXT_CHARS = 5_000
 MAX_EVENT_CONTENT_CHARS = 512
 MAX_OBSERVATION_CONTENT_CHARS = 512
 MAX_METADATA_CHARS = 256
-MAX_INPUT_SNAPSHOT_CHARS = 12_000
+MAX_INPUT_SNAPSHOT_CHARS = 16_000
 MAX_EVENTS = 64
 MAX_OBSERVATIONS = 16
 MAX_PROMPT_CHARS = 32_000
@@ -106,6 +107,7 @@ SYSTEM_PROMPT = """Ты выполняешь техническую редукц
       "causal_role": "choice|updated_belief|goal|constraint|unresolved_tension|affective_coordinate",
       "content": <краткая формулировка наблюдаемого устойчивого остатка>,
       "confidence": <число 0..1>,
+      "world": [{"name": <имя>, "kind": <тип>, "aspect": <аспект>, "origin": <источник>}],
       "evidence_refs": [
         {"source": "channel_input|channel_output", "key": <top-level key>} |
         {"source": "action", "ordinal": <integer>} |
@@ -125,6 +127,17 @@ reason и residues=[]. Иначе no_residue=false, reason=null и 1..4 residues
 Ссылку trace добавляй только при наблюдаемом подтверждении, пересмотре, отказе,
 восстановлении причины или конфликте с предъявленным воспоминанием.
 Сам показ следа не означает его использования и не требует нового остатка.
+Поле world необязательно. Для значимых объектов опыта укажи до четырёх записей.
+Разрешай местоимение только при однозначном предмете разговора. В таком случае
+укажи имя в content. Если предмет неясен, оставь список пустым.
+Каждая запись содержит name (точное имя из content), kind (person, agent,
+organization, system, project, place, group, idea, other), aspect (fact,
+experience, attitude, expectation, intention, obligation, conflict, affect,
+ability, limitation, change), origin (observed, reported, inferred, unknown).
+Для подтверждённого опыта самого агента используй name="@self" и kind="self".
+Различай сообщения других участников и личный опыт. Сохраняй источник
+пересказа и противоречия в content. Не выводи устойчивую черту из одного
+события. Используй world_context только для ориентации, не как новое evidence.
 Поле affect обязательно только для causal_role=affective_coordinate и запрещено
 для остальных ролей. Оно описывает лишь evidence-bound координату/изменение,
 не отдельную сущность и не самостоятельный второй источник состояния. Его
@@ -256,6 +269,7 @@ def _act_residue_json_schema(coordinates: ActCoordinates) -> dict[str, Any]:
         }
 
     common_properties = {
+        "world": {"type": "array", "maxItems": 4, "items": Hint.model_json_schema()},
         "kind": {"enum": sorted(ALLOWED_KINDS)},
         "content": {
             "type": "string",
@@ -575,6 +589,9 @@ def _project_input(
             "presented_observation_ids",
             "trace_coordinates",
         }
+        if "world_context" in raw_input_snapshot:
+            expected_snapshot_keys.add("world_context")
+            visible_world(raw_input_snapshot["world_context"], visible_trace_ids(raw_input_snapshot))
         if set(raw_input_snapshot) != expected_snapshot_keys:
             raise ValueError("input_snapshot fields не совпадают с allowlist")
         raw_carrier = raw_input_snapshot.get("carrier")
@@ -753,7 +770,7 @@ def _validate_response(
     for item in residues_raw:
         required = {"kind", "causal_role", "content", "confidence", "evidence_refs"}
         if not isinstance(item, dict) or not required.issubset(item) or (
-            set(item) - required != ({"affect"} if "affect" in item else set())
+            set(item) - required - {"affect", "world"}
         ):
             raise ValueError(
                 "residue содержит неизвестные или отсутствующие поля"
@@ -809,6 +826,11 @@ def _validate_response(
             "confidence": float(confidence),
             "evidence_refs": refs,
         }
+        if "world" in item:
+            hints = HINTS.validate_python(item["world"], strict=True)
+            if len(hints) > 4:
+                raise ValueError("too many world references")
+            residue["world"] = [hint.model_dump() for hint in hints]
         if affect is not None:
             residue["affect"] = affect
         residues.append(residue)

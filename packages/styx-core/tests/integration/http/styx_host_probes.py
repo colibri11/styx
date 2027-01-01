@@ -4,10 +4,12 @@ import os
 
 
 def _hermes_wire(fetch, agent, session, small, monkeypatch, tmp_path):
+    import inspect
     from types import SimpleNamespace
 
     from styx_hermes import _agent_session, _hermes_path
     _hermes_path.ensure_on_path()
+    from agent.subagent_lifecycle import bind_subagent_parent
     from agent.turn_context import _collect_pre_llm_call_context, build_api_messages
     from hermes_cli import config, lifecycle
     from styx_hermes.engine import pre_llm_hook, post_llm_hook
@@ -23,26 +25,29 @@ def _hermes_wire(fetch, agent, session, small, monkeypatch, tmp_path):
     _agent_session.declare_act(session, "delayed" if small else "review")
     host = SimpleNamespace(
         session_id=session, model="test-model", _current_turn_timestamp=0,
+        context_compressor=SimpleNamespace(context_length=8192),
         _copy_reasoning_content_for_api=lambda *_: None,
         _should_sanitize_tool_calls=lambda: False, ephemeral_system_prompt="",
     )
     prompt = "Can the shipment proceed?"
     messages = [{"role": "user", "content": prompt}]
     try:
-        context = _collect_pre_llm_call_context(
-            host, effective_task_id="task", turn_id="next", original_user_message=prompt,
-            messages=messages, conversation_history=[],
-        )
+        with bind_subagent_parent(host):
+            context = _collect_pre_llm_call_context(
+                host, effective_task_id="task", turn_id="next", original_user_message=prompt,
+                messages=messages, conversation_history=[],
+            )
+        optional = {"moa_config": None} if "moa_config" in inspect.signature(build_api_messages).parameters else {}
         wire, _ = build_api_messages(
             host, messages, current_turn_user_idx=0, ext_prefetch_cache="",
-            plugin_user_context=context, moa_config=None, active_system_prompt="",
+            plugin_user_context=context, active_system_prompt="", **optional,
         )
         followup, _ = build_api_messages(
             host, [*messages, {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "check", "type": "function", "function": {"name": "inspect", "arguments": "{}"},
             }]}, {"role": "tool", "tool_call_id": "check", "content": "ok"}],
             current_turn_user_idx=0, ext_prefetch_cache="", plugin_user_context=context,
-            moa_config=None, active_system_prompt="",
+            active_system_prompt="", **optional,
         )
         assert followup[0] == wire[0] and followup[-1]["role"] == "tool"
         assert not list(tmp_path.rglob("*.txt"))

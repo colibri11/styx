@@ -64,7 +64,7 @@ _CAUSAL_ROLES = frozenset({
 })
 _RESIDUE_KEYS = frozenset({
     "kind", "causal_role", "content", "confidence", "evidence_refs", "embedding",
-    "affect",
+    "affect", "world",
 })
 _AFFECT_KEYS = frozenset({
     "valence_delta", "arousal_delta", "dominance_delta",
@@ -573,6 +573,7 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ActReductionConflict("frozen continuity envelope must be an object")
     details_omitted = "details_omitted" in raw
     raw_keys = set(raw)
+    raw_keys.discard("world_context")
     current_top = (
         _PROMPT_TOP_KEYS | {"details_omitted"}
         if details_omitted else _PROMPT_TOP_KEYS
@@ -589,6 +590,8 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
         prompt_shape = "legacy_consequences"
     else:
         raise ActReductionConflict("frozen continuity fields do not match allowlist")
+    if "world_context" in raw and (details_omitted or prompt_shape != "observations"):
+        raise ActReductionConflict("invalid world context envelope")
     if details_omitted and raw["details_omitted"] is not True:
         raise ActReductionConflict("details_omitted must be true when present")
 
@@ -876,7 +879,17 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
             "score": round(float(score), 6),
         })
 
+    world_fields = {}
+    if "world_context" in raw:
+        from styx.engine.world import visible_world
+
+        try:
+            visible_world(raw["world_context"], {t["memory_id"] for t in visible_traces})
+        except ValueError as exc:
+            raise ActReductionConflict("invalid frozen world context") from exc
+        world_fields["world_context"] = redact_journal_json(raw["world_context"])
     return {
+        **world_fields,
         # Keep the existing worker schema, but populate it exclusively from
         # fields present in the parsed model-visible envelope.  Non-visible
         # diagnostic coordinates are explicit null/empty placeholders.
@@ -1755,7 +1768,7 @@ def _normalise_residues(
         if not isinstance(raw, Mapping):
             raise ActReductionValidationError("each residue must be an object")
         unknown = set(raw) - _RESIDUE_KEYS
-        required = _RESIDUE_KEYS - {"embedding", "affect"}
+        required = _RESIDUE_KEYS - {"embedding", "affect", "world"}
         if unknown or not required.issubset(raw):
             raise ActReductionValidationError("residue fields do not match the allowlist")
         kind = raw["kind"]
@@ -1790,7 +1803,18 @@ def _normalise_residues(
         # Exact duplicates add no provenance and make result hashing ambiguous.
         if len({json.dumps(item, sort_keys=True) for item in safe_refs}) != len(safe_refs):
             raise ActReductionValidationError("residue evidence_refs must be unique")
+        world = raw.get("world", [])
+        if "world" in raw:
+            from styx.engine.world import HINTS
+
+            try:
+                world = [hint.model_dump() for hint in HINTS.validate_python(world, strict=True)]
+            except ValueError as exc:
+                raise ActReductionValidationError("invalid world references") from exc
+            if len(world) > 4:
+                raise ActReductionValidationError("too many world references")
         normalised.append({
+            **({"world": world} if "world" in raw else {}),
             "kind": kind,
             "causal_role": causal_role,
             "content": redact_journal_text(content, limit=MAX_RESIDUE_CONTENT),
@@ -2365,6 +2389,9 @@ def apply_act_reduction(
                             ),
                         ),
                     )
+        from styx.storage.world import index_trace
+
+        index_trace(conn, agent_id, memory_id, residue["content"], residue["causal_role"], residue.get("world"))
         _apply_affective_residue(
             conn,
             agent_id=agent_id,
