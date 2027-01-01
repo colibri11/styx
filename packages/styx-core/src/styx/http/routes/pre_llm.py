@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from styx.engine import pre_llm_inject
 from styx.http import registry
@@ -17,10 +17,11 @@ router = APIRouter()
     response_model=PreLlmInjectResponse,
     dependencies=[Depends(require_auth)],
 )
-def pre_llm(req: PreLlmInjectRequest) -> PreLlmInjectResponse:
+def pre_llm(req: PreLlmInjectRequest, request: Request) -> PreLlmInjectResponse:
     # registry.get валидирует agent_id зарегистрирован, но если
     # pre_llm_inject не configure'нут — возвращаем None (fail-open).
     registry.get(req.agent_id)
+    registry.note_activity(request, req.agent_id)
 
     kwargs = dict(req.extra)
     if req.session_id is not None:

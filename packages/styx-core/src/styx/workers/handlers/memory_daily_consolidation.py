@@ -193,11 +193,21 @@ def create_memory_daily_consolidation_handler() -> Handler:
         ]
 
         # LLM call.
+        instructions = SYSTEM_PROMPT
+        if task.payload.get("review_changes") is True:
+            memories.sort(key=lambda item: item["created_at"])
+            instructions += (
+                "\nЗаписи расположены по времени сохранения, от ранних к поздним. "
+                "Если источники прямо описывают изменение решения или состояния, "
+                "сохрани исходную позицию, переход и актуальную позицию. Причину указывай "
+                "только при явном подтверждении. Порядок записи сам по себе не доказывает "
+                "изменение. При неразрешимом противоречии верни skip=true."
+            )
         user_prompt = _build_user_prompt(memories)
         try:
             raw = ctx.llm.chat_json(
                 messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "system", "content": instructions},
                     {"role": "user", "content": user_prompt},
                 ],
             )

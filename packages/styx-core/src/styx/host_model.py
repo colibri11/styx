@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from styx import sleep
 from styx.llm import OllamaTerminalError, _tolerant_json_extract
 
 
@@ -30,7 +31,9 @@ class _Request:
     messages: list[dict[str, str]]
     schema: dict[str, Any] | None
     deadline: float
+    task_type: str | None = None
     claimed: bool = False
+    cancelled: bool = False
     result: tuple[str, str | None] | None = None
 
 
@@ -42,26 +45,79 @@ class HostModelBroker:
         self._last_poll: dict[str, float] = {}
         self._deferred_until: dict[str, float] = {}
         self._closed = False
+        self._wakes: dict[str, int] = {}
 
     def authorize(self, agent_id: str, token: str) -> bool:
         expected = self.tokens.get(agent_id)
         return expected is not None and token.isascii() and secrets.compare_digest(expected, token)
 
+    def _blocked(self, agent: str, now: float) -> str | None:
+        if self._closed:
+            return "closed"
+        if now < self._deferred_until.get(agent, 0):
+            return "deferred"
+        if agent in self._requests:
+            return "busy"
+        if now - self._last_poll.get(agent, float("-inf")) > 5:
+            return "stale"
+        return None
+
     def available_agents(self) -> list[str]:
+        """Free slots only. An accepted completion is also a fresh contact."""
         with self._condition:
             now = time.monotonic()
-            return [agent for agent, last in self._last_poll.items()
-                    if now - last <= 5 and now >= self._deferred_until.get(agent, 0)]
+            return [a for a in self._last_poll if not self._blocked(a, now)]
+
+    def ready_agents(self) -> list[str]:
+        """Readiness includes busy executors, but never an expired lease."""
+        with self._condition:
+            if self._closed:
+                return []
+            now = time.monotonic()
+            ready = []
+            for agent, last in self._last_poll.items():
+                if now < self._deferred_until.get(agent, 0):
+                    continue
+                req = self._requests.get(agent)
+                if req and req.result is None and req.claimed:
+                    if now < req.deadline:
+                        ready.append(agent)
+                elif now - last <= 5:
+                    ready.append(agent)
+            return ready
+
+    def contact_age(self, agent: str) -> float | None:
+        with self._condition:
+            last = self._last_poll.get(agent)
+            return None if last is None else round(time.monotonic() - last, 3)
+
+    def revision(self, agent_id: str) -> int:
+        with self._condition:
+            return self._wakes.get(agent_id, 0)
+
+    def wake(self, agent_id: str) -> None:
+        """Do not dispatch queued maintenance. Let paid inference finish."""
+        with self._condition:
+            if agent_id not in self.tokens:
+                return
+            self._wakes[agent_id] = self.revision(agent_id) + 1
+            req = self._requests.get(agent_id)
+            if req and not req.claimed and req.task_type in sleep.NIGHT + sleep.REST:
+                req.cancelled = True
+                self._condition.notify_all()
 
     def claim(self, agent_id: str) -> dict[str, Any] | None:
         with self._condition:
             now = time.monotonic()
+            if self._closed or agent_id not in self.tokens:
+                return None
             self._last_poll[agent_id] = now
             request = self._requests.get(agent_id)
-            if request is None or request.claimed or request.deadline <= now:
+            if request is None or request.claimed or request.cancelled or request.deadline <= now:
                 return None
             request.claimed = True
             return {
+                "task_type": request.task_type,
                 "request_id": request.id, "messages": request.messages,
                 "json_schema": request.schema, "timeout_s": request.deadline - now,
             }
@@ -69,26 +125,44 @@ class HostModelBroker:
     def complete(self, agent_id: str, request_id: str, status: str, text: str | None) -> bool:
         with self._condition:
             request = self._requests.get(agent_id)
-            if (request is None or request.id != request_id or not request.claimed
-                    or request.deadline <= time.monotonic() or request.result is not None):
+            now = time.monotonic()
+            if (self._closed or request is None or request.id != request_id or not request.claimed
+                    or request.deadline <= now or request.result is not None
+                    or status not in ("ok", "invalid", "retry")):
                 return False
+            self._last_poll[agent_id] = now
+            if status == "retry":
+                self._deferred_until[agent_id] = now + 5
             request.result = status, text
             self._condition.notify_all()
             return True
 
     def generate(self, agent_id: str, messages: list[dict[str, str]],
-                 json_schema: dict[str, Any] | None, timeout_s: float) -> Any:
+                 json_schema: dict[str, Any] | None, timeout_s: float,
+                 task_type: str | None = None, revision: int | None = None) -> Any:
         with self._condition:
-            if self._closed or agent_id not in self.available_agents() or agent_id in self._requests:
-                raise HostModelUnavailable("Host model executor is unavailable")
-            request = _Request(uuid.uuid4().hex, messages, json_schema, time.monotonic() + timeout_s)
+            now = time.monotonic()
+            if revision is not None and revision != self.revision(agent_id):
+                raise HostModelUnavailable("interrupted")
+            reason = self._blocked(agent_id, now)
+            if reason:
+                raise HostModelUnavailable(reason)
+            request = _Request(uuid.uuid4().hex, messages, json_schema, now + timeout_s, task_type)
             self._requests[agent_id] = request
             try:
-                self._condition.wait_for(lambda: request.result is not None or self._closed, timeout_s)
-                status, content = request.result or ("retry", None)
-                if status == "retry":
+                self._condition.wait_for(
+                    lambda: request.result is not None or request.cancelled or self._closed, timeout_s,
+                )
+                if request.cancelled:
+                    raise HostModelUnavailable("interrupted")
+                if request.result is None:
+                    if self._closed:
+                        raise HostModelUnavailable("closed")
                     self._deferred_until[agent_id] = time.monotonic() + 5
-                    raise HostModelUnavailable("Host model did not complete the request")
+                    raise HostModelUnavailable("deadline")
+                status, content = request.result
+                if status == "retry":
+                    raise HostModelUnavailable("retry")
                 if status == "invalid":
                     raise HostOutputRejected("Host model rejected structured output")
                 result = _tolerant_json_extract(content or "")
@@ -109,9 +183,13 @@ class HostChatClient:
     broker: HostModelBroker
     agent_id: str
     default_timeout_s: float
+    task_type: str | None = None
+    revision: int | None = None
 
     def chat_json(self, messages: list[dict[str, str]], *,
                   json_schema: dict[str, Any] | None = None,
                   timeout_s: float | None = None, max_attempts: int | None = None) -> Any:
         timeout = self.default_timeout_s if timeout_s is None else timeout_s
-        return self.broker.generate(self.agent_id, messages, json_schema, timeout)
+        return self.broker.generate(
+            self.agent_id, messages, json_schema, timeout, self.task_type, self.revision,
+        )

@@ -29,7 +29,7 @@ _hermes_path.ensure_on_path()
 from styx_hermes.engine.post_llm_hook import on_post_llm_call  # noqa: E402
 from styx_hermes.engine.pre_llm_hook import on_pre_llm_call  # noqa: E402
 from styx_hermes.engine.transport import register_with_hermes  # noqa: E402
-from styx_hermes.host_model import start_for_turn  # noqa: E402
+from styx_hermes.host_model import register_tasks, start_for_turn  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -46,11 +46,13 @@ def register(ctx) -> None:
         "(api_mode='chat_completions'+'codex_responses')"
     )
 
+    routed = register_tasks(ctx)
+
     def pre_llm_call(**kwargs):
         llm = getattr(ctx, "llm", None)
         if llm is not None:
             try:
-                start_for_turn(llm, str(kwargs.get("session_id") or ""))
+                start_for_turn(llm, str(kwargs.get("session_id") or ""), routed=routed)
             except (ImportError, OSError, ValueError):
                 log.warning("Styx host model executor could not start")
         return on_pre_llm_call(**kwargs)

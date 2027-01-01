@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import uuid
 from types import SimpleNamespace
@@ -152,13 +153,17 @@ def test_spill_budget_does_not_use_another_sessions_window(monkeypatch) -> None:
     from agent.subagent_lifecycle import bind_subagent_parent
     from hermes_cli import config
 
+    from agent.hook_output_spill import get_spill_config
+
+    # Hermes 1.0.2 has a fixed default, 1.1.2 scales it by the live window.
+    fallback = 8_000 if "default_max_chars" in inspect.signature(get_spill_config).parameters else 10_000
     monkeypatch.setattr(config, "load_config", lambda: {})
     agent = SimpleNamespace(
         session_id="other", context_compressor=SimpleNamespace(context_length=128_000),
     )
     with bind_subagent_parent(agent):
-        assert pre_llm_hook._hermes_prompt_limit("session-1") == 8_000
-    assert pre_llm_hook._hermes_prompt_limit("session-1") == 8_000
+        assert pre_llm_hook._hermes_prompt_limit("session-1") == fallback
+    assert pre_llm_hook._hermes_prompt_limit("session-1") == fallback
     monkeypatch.setattr(config, "load_config", lambda: {
         "hooks": {"output_spill": {"enabled": False}},
     })
@@ -179,6 +184,10 @@ def test_hermes_request_carries_the_complete_rendered_envelope(
     from hermes_cli import config, lifecycle
     from styx.storage.cognition import build_system_prompt_addition
 
+    from agent.hook_output_spill import get_spill_config
+
+    if override is None and "default_max_chars" not in inspect.signature(get_spill_config).parameters:
+        limit = 10_000
     spill_config = {"directory": str(tmp_path)}
     if override is not None:
         spill_config["max_chars"] = override
@@ -237,6 +246,7 @@ def test_hermes_request_carries_the_complete_rendered_envelope(
     wire, _ = build_api_messages(
         agent, messages, current_turn_user_idx=0, ext_prefetch_cache="",
         plugin_user_context=context, active_system_prompt="",
+        **({"moa_config": None} if "moa_config" in inspect.signature(build_api_messages).parameters else {}),
     )
 
     assert len(rendered) == 1

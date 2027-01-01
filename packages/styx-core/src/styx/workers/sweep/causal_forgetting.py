@@ -125,13 +125,15 @@ def run_causal_forgetting_sweep(
     *,
     config: CausalForgettingConfig,
     now: dt.datetime | None = None,
+    only_agent: str | None = None,
 ) -> CausalForgettingSummary:
     """Apply at most one small, fully evidenced operation per idle agent."""
     summary = CausalForgettingSummary()
     if not config.enabled:
         return summary
     moment = now or dt.datetime.now(tz=dt.timezone.utc)
-    for agent_id in list_subject_agents(conn):
+    agents = [only_agent] if only_agent else list_subject_agents(conn)
+    for agent_id in agents:
         if turn_state.is_active(agent_id, now=moment):
             summary.skipped_agents += 1
             continue

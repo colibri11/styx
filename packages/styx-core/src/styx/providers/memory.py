@@ -217,7 +217,7 @@ class StyxMemoryCore:
     def _auxiliary_client(self, config: StyxConfig, timeout_s: float) -> ChatClient | None:
         broker = self._host_model_broker
         if broker is not None and (self._agent_id in broker.tokens or config.llm_backend == "host"):
-            return HostChatClient(broker, self._agent_id, timeout_s)
+            return HostChatClient(broker, self._agent_id, timeout_s, "affect")
         if config.llm_backend != "ollama":
             return make_chat_client(config, timeout_s=timeout_s, max_attempts=1)
         return None

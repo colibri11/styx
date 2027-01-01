@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextvars
 import json
 import logging
@@ -19,7 +20,31 @@ _lock = threading.Lock()
 _executors: dict[tuple[str, str, str], threading.Thread] = {}
 
 
-def start_for_turn(llm, session_id: str) -> None:
+# Only local, explicitly registered keys can be passed to the host.
+TASKS = {
+    "importance_scoring_from_content": ("styx_importance", "Importance scoring"),
+    "usage_classification": ("styx_usage", "Memory usage classification"),
+    "dialogue_batch_consolidation": ("styx_dialogue", "Dialogue summaries"),
+    "memory_daily_consolidation": ("styx_consolidation", "Daily memory consolidation"),
+    "reinterpret_merge": ("styx_reinterpret", "Memory reinterpretation"),
+    "act_residue_reduction": ("styx_reduction", "Cognitive act reduction"),
+    "affect": ("styx_affect", "Emotional transitions"),
+}
+
+
+def register_tasks(ctx) -> bool:
+    register = getattr(ctx, "register_auxiliary_task", None)
+    if not callable(register):
+        return False
+    register("styx_memory", display_name="Styx · Memory", description="Default for Styx tasks")
+    for key, title in TASKS.values():
+        register(key, display_name=f"Styx · {title}", description=title, inherit_from="styx_memory")
+    return True
+
+
+def start_for_turn(llm, session_id: str, *, routed: bool = True) -> None:
+    if profile_value("STYX_HOST_EXECUTOR") == "standalone":
+        return
     token = profile_value("STYX_HOST_MODEL_TOKEN")
     if not token:
         return
@@ -34,20 +59,21 @@ def start_for_turn(llm, session_id: str) -> None:
             return
         context = contextvars.copy_context()
         thread = threading.Thread(
-            target=context.run, args=(_poll, key, llm, token), daemon=True,
+            target=context.run, args=(_poll, key, llm, token, routed), daemon=True,
             name="styx-host-model",
         )
         _executors[key] = thread
         thread.start()
 
 
-def _poll(key: tuple[str, str, str], llm, token: str) -> None:
+def _poll(key: tuple[str, str, str], llm, token: str, routed: bool = True,
+          *, standalone: bool = False) -> None:
     home, agent_id, base_url = key
     refused = False
     try:
         with requests.Session() as client:
             client.headers["X-Styx-Model-Token"] = token
-            while _agent_session.has_binding(home, agent_id, base_url):
+            while standalone or _agent_session.has_binding(home, agent_id, base_url):
                 try:
                     response = client.post(
                         f"{base_url}/model/host/claim", json={"agent_id": agent_id},
@@ -63,7 +89,7 @@ def _poll(key: tuple[str, str, str], llm, token: str) -> None:
                     refused = False
                     request = response.json()["request"]
                     if request is not None:
-                        _execute(client, base_url, agent_id, llm, request)
+                        _execute(client, base_url, agent_id, llm, request, routed=routed)
                 except (requests.RequestException, ValueError, KeyError):
                     log.debug("Styx host model handoff unavailable")
                 time.sleep(1.0)
@@ -99,7 +125,7 @@ def _json_type(value) -> str:
     }.get(type(value), "unknown")
 
 
-def _complete(llm, instructions: str, user_input: str, schema, timeout_s: float) -> str | None:
+def _complete(llm, instructions: str, user_input: str, schema, timeout_s: float, task=None) -> str | None:
     deadline = time.monotonic() + timeout_s - 1  # reserve the completion POST
     reduction = _is_reduction_schema(schema)
     for attempt in range(2):
@@ -113,6 +139,7 @@ def _complete(llm, instructions: str, user_input: str, schema, timeout_s: float)
                 input=[{"type": "text", "text": user_input}],
                 json_schema=schema, json_mode=schema is None,
                 purpose="styx.memory", timeout=max(0.1, remaining),
+                **({"task": task} if task else {}),
             )
         except ValueError as exc:
             # Hermes wraps schema failures. Other ValueErrors can be request errors.
@@ -146,13 +173,14 @@ def _complete(llm, instructions: str, user_input: str, schema, timeout_s: float)
     return None
 
 
-def _execute(client: requests.Session, base_url: str, agent_id: str, llm, request: dict) -> None:
+def _execute(client: requests.Session, base_url: str, agent_id: str, llm, request: dict, *, routed: bool = True) -> None:
     messages = request["messages"]
     instructions = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
     user_input = "\n\n".join(message["content"] for message in messages if message["role"] == "user")
     payload = {"agent_id": agent_id, "request_id": request["request_id"], "status": "retry"}
     try:
-        text = _complete(llm, instructions, user_input, request["json_schema"], request["timeout_s"])
+        slot = TASKS.get(request.get("task_type"), ("styx_memory", ""))[0] if routed else None
+        text = _complete(llm, instructions, user_input, request["json_schema"], request["timeout_s"], slot)
         if isinstance(text, str) and len(text) <= 131072:
             payload.update(status="ok", text=text)
         else:
@@ -166,3 +194,37 @@ def _execute(client: requests.Session, base_url: str, agent_id: str, llm, reques
     )
     if response.status_code != 409:
         response.raise_for_status()
+
+
+def _profile_llm():
+    """Use the installed plugin's own identity and policy, even without a session."""
+    from agent.plugin_llm import PluginLlm
+    from hermes_cli.plugins import get_plugin_auxiliary_tasks
+
+    owners = [row["plugin"] for row in get_plugin_auxiliary_tasks()
+              if row["key"] == "styx_memory"]
+    if len(owners) != 1 or owners[0].split("/")[-1] != "styx":
+        raise SystemExit("Enable the Styx plugin in this Hermes profile first")
+    return PluginLlm(plugin_id=owners[0])
+
+
+def main() -> None:
+    """Long-lived executor for one profile. No conversational agent or synthetic turns."""
+    parser = argparse.ArgumentParser(description="Serve Styx memory jobs from one Hermes profile")
+    parser.add_argument("--agent-id", required=True)
+    args = parser.parse_args()
+    from styx_hermes._hermes_path import ensure_on_path
+
+    ensure_on_path()
+    from hermes_cli.env_loader import load_hermes_dotenv
+    from styx_hermes._profile import profile_config
+
+    load_hermes_dotenv()
+    home = profile_key()
+    token = profile_value("STYX_HOST_MODEL_TOKEN")
+    url = profile_value("STYX_DAEMON_URL") or profile_config().get("daemon_url")
+    if not home or not token or not url or not args.agent_id.strip():
+        parser.error("A bound profile, agent ID, daemon URL and STYX_HOST_MODEL_TOKEN are required")
+    if profile_value("STYX_HOST_EXECUTOR") != "standalone":
+        parser.error("Set STYX_HOST_EXECUTOR=standalone for both Hermes and this executor")
+    _poll((home, args.agent_id, url.rstrip("/")), _profile_llm(), token, standalone=True)

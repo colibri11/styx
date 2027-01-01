@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from styx.sleep import SleepSchedule
 
 CONFIG_FILENAME = "styx.json"
 
@@ -39,6 +40,7 @@ class StyxConfig:
     llm_model: str = "qwen3:4b-local"
     llm_timeout_s: float = 60.0
     llm_max_attempts: int = 2
+    sleep: SleepSchedule | None = field(default=None, kw_only=True)
     llm_backend: str = "host"
     llm_api_key: str | None = field(default=None, repr=False)
     llm_json_format: str = "json_schema"
@@ -462,6 +464,7 @@ def load(hermes_home: str | os.PathLike[str] | None = None) -> StyxConfig:
         "llm_api_key",
         "llm_json_format",
         "host_model_tokens",
+        "sleep",
         "embedding_model",
         "embedding_dim",
         "embedding_timeout_s",
@@ -690,6 +693,7 @@ def load(hermes_home: str | os.PathLike[str] | None = None) -> StyxConfig:
         llm_api_key=merged.get("llm_api_key"),
         llm_json_format=llm_json_format,
         host_model_tokens=host_model_tokens,
+        sleep=SleepSchedule.parse(merged.get("sleep")),
         llm_rate_limit_capacity=int(merged.get("llm_rate_limit_capacity", 4)),
         llm_rate_limit_refill_per_s=float(
             merged.get("llm_rate_limit_refill_per_s", 1.0)
@@ -1025,6 +1029,7 @@ def _read_env() -> dict[str, Any]:
         "llm_backend": os.environ.get("STYX_LLM_BACKEND"),
         "llm_api_key": os.environ.get("STYX_LLM_API_KEY"),
         "llm_json_format": os.environ.get("STYX_LLM_JSON_FORMAT"),
+        "sleep": os.environ.get("STYX_SLEEP") or None,
         "host_model_tokens": os.environ.get("STYX_HOST_MODEL_TOKENS"),
         "llm_model": os.environ.get("STYX_LLM_MODEL"),
         "llm_timeout_s": (

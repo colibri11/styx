@@ -38,6 +38,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from styx import sleep
 from styx.config import StyxConfig
 from styx.embedding import EmbeddingClient, make_embedding_client
 from styx.embedding_activity import InferenceActivity
@@ -74,6 +75,7 @@ class LlmTask:
     payload: dict[str, Any]
     retry_count: int
     agent_id: str | None = None
+    partial: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,8 @@ class HandlerContext:
     rate_limit: LLMRateLimiter
     logger: logging.Logger
     embedder: EmbeddingClient | None = None
+    check_phase: Callable[[], None] | None = None
+    checkpoint: Callable[[dict], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +122,7 @@ class Handler(Protocol):
 class WorkerMetrics:
     processed: int = 0
     failed: int = 0
+    returned_pending: int = 0
     skipped_no_handler: int = 0
     stale_reaped: int = 0
     processed_by_type: dict[str, int] = field(default_factory=dict)
@@ -127,6 +132,7 @@ class WorkerMetrics:
         return {
             "processed": self.processed,
             "failed": self.failed,
+            "returned_pending": self.returned_pending,
             "skipped_no_handler": self.skipped_no_handler,
             "stale_reaped": self.stale_reaped,
             "processed_by_type": dict(self.processed_by_type),
@@ -166,6 +172,7 @@ class LlmWorker:
         host_model_broker: HostModelBroker | None = None,
         host_model_only: bool = False,
         host_model_timeout_s: float = 60.0,
+        sleep_schedule: sleep.SleepSchedule | None = None,
         embedding_config: StyxConfig | None = None,
         inference_activity: InferenceActivity | None = None,
     ) -> None:
@@ -174,6 +181,7 @@ class LlmWorker:
         self._rate_limit = rate_limit
         self._embedder = embedder
         self._embedding_config = embedding_config
+        self._schedule = sleep_schedule
         self._embedding_overrides: dict[str, EmbeddingClient] = {}
         self._inference_activity = inference_activity
         self._host_model_broker = host_model_broker
@@ -292,8 +300,33 @@ class LlmWorker:
             broker = self._host_model_broker
             if broker is not None and task.agent_id in broker.tokens:
                 assert task.agent_id is not None
-                llm = HostChatClient(broker, task.agent_id, self._host_model_timeout_s)
+                revision = (broker.revision(task.agent_id)
+                            if self._schedule and task.task_type in sleep.REST + sleep.NIGHT else None)
+                llm = HostChatClient(
+                    broker, task.agent_id, self._host_model_timeout_s, task.task_type, revision,
+                )
+
+            def check_phase():
+                if self._schedule and task.agent_id and not sleep.allowed(
+                    task.task_type, sleep.phase(self._conn, task.agent_id, self._schedule)
+                ):
+                    raise HostModelUnavailable("interrupted")
+
+            def checkpoint(progress):
+                # Only used before the dialogue handler starts applying its window.
+                with self._conn.cursor() as cur:
+                    cur.execute("UPDATE llm_tasks SET result=%s,started_at=clock_timestamp() WHERE id=%s AND status='running'",
+                                (Jsonb(progress), task.id))
+                    if cur.rowcount != 1:
+                        raise RuntimeError("dialogue task lost its claim")
+                self._conn.commit()
+                self._last_drain_progress_at = time.monotonic()
+
+            if task.task_type in (*sleep.REST, *sleep.NIGHT):
+                check_phase()
             ctx = HandlerContext(
+                check_phase=check_phase if self._schedule else None,
+                checkpoint=checkpoint if task.task_type == "dialogue_batch_consolidation" else None,
                 conn=self._conn,
                 llm=llm,
                 rate_limit=self._rate_limit,
@@ -303,8 +336,13 @@ class LlmWorker:
             activity = self._inference_activity
             with activity.foreground() if activity else nullcontext():
                 out = handler(task, ctx)
-        except HostModelUnavailable:
+        except HostModelUnavailable as exc:
             self._conn.rollback()
+            self._metrics.returned_pending += 1
+            log.info("queue return task=%s type=%s reason=%s contact_age_s=%s count=%d",
+                     task.id, task.task_type, exc,
+                     broker.contact_age(task.agent_id) if broker and task.agent_id else None,
+                     self._metrics.returned_pending)
             with self._conn.cursor() as cur:
                 cur.execute(
                     "UPDATE llm_tasks SET status='pending', started_at=NULL "
@@ -399,6 +437,7 @@ class LlmWorker:
             "queue": {
                 "processed": self._metrics.processed,
                 "failed": self._metrics.failed,
+                "returned_pending": self._metrics.returned_pending,
                 "skipped_no_handler": self._metrics.skipped_no_handler,
                 "stale_reaped": self._metrics.stale_reaped,
             },
@@ -455,14 +494,30 @@ class LlmWorker:
     def _claim_next(self, conn: psycopg.Connection) -> LlmTask | None:
         broker = self._host_model_broker
         with conn.cursor(row_factory=dict_row) as cur:
-            if broker is None and not self._embedding_overrides:
+            if broker is None and not self._embedding_overrides and not self._schedule:
                 cur.execute(
                     "UPDATE llm_tasks SET status='running', started_at=now() "
                     "WHERE id=(SELECT id FROM llm_tasks WHERE status='pending' "
                     "ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) "
-                    "RETURNING id,task_type,memory_id,payload,retry_count"
+                    "RETURNING id,task_type,memory_id,payload,retry_count,result"
                 )
             else:
+                rest, night = [], []
+                if self._schedule:
+                    owners = conn.execute(
+                        "SELECT DISTINCT COALESCE(m.agent_id, q.payload->>'agent_id') "
+                        "FROM llm_tasks q LEFT JOIN memories m ON m.id=q.memory_id "
+                        "WHERE q.status='pending' AND q.task_type=ANY(%s::text[])",
+                        (list(sleep.REST + sleep.NIGHT),),
+                    ).fetchall()
+                    for (agent,) in owners:
+                        if not agent:
+                            continue
+                        current = sleep.phase(conn, agent, self._schedule)
+                        if current != "awake":
+                            rest.append(agent)
+                        if current == "sleep":
+                            night.append(agent)
                 cur.execute(
                     "UPDATE llm_tasks task SET status='running', started_at=now() "
                     "FROM (SELECT q.id, owner.agent_id FROM llm_tasks q "
@@ -471,11 +526,21 @@ class LlmWorker:
                     "      WHERE q.status='pending' AND (q.task_type='document_chunk_embed' "
                     "        OR owner.agent_id = ANY(%s::text[]) "
                     "        OR (NOT %s AND NOT COALESCE(owner.agent_id = ANY(%s::text[]), false))) "
-                    "      ORDER BY q.created_at FOR UPDATE OF q SKIP LOCKED LIMIT 1) chosen "
+                    "      AND (NOT %s OR CASE "
+                    "        WHEN q.task_type=ANY(%s::text[]) THEN owner.agent_id=ANY(%s::text[]) "
+                    "        WHEN q.task_type=ANY(%s::text[]) THEN owner.agent_id=ANY(%s::text[]) "
+                    "        ELSE true END) "
+                    "      ORDER BY CASE WHEN %s THEN CASE q.task_type "
+                    "        WHEN 'act_residue_reduction' THEN 0 "
+                    "        WHEN 'dialogue_batch_consolidation' THEN 2 "
+                    "        WHEN 'reinterpret_merge' THEN 3 WHEN 'memory_daily_consolidation' THEN 4 "
+                    "        WHEN 'usage_classification' THEN 5 ELSE 1 END ELSE 0 END, "
+                    "        q.created_at FOR UPDATE OF q SKIP LOCKED LIMIT 1) chosen "
                     "WHERE task.id=chosen.id "
-                    "RETURNING task.id,task.task_type,task.memory_id,task.payload,task.retry_count,chosen.agent_id",
+                    "RETURNING task.id,task.task_type,task.memory_id,task.payload,task.retry_count,task.result,chosen.agent_id",
                     (broker.available_agents() if broker else [], self._host_model_only,
-                     list(broker.tokens) if broker else []),
+                     list(broker.tokens) if broker else [], bool(self._schedule),
+                     list(sleep.REST), rest, list(sleep.NIGHT), night, bool(self._schedule)),
                 )
             row = cur.fetchone()
         conn.commit()
@@ -488,6 +553,7 @@ class LlmWorker:
             payload=row["payload"] or {},
             retry_count=row["retry_count"],
             agent_id=row.get("agent_id"),
+            partial=row.get("result"),
         )
 
     def _mark_done(

@@ -120,7 +120,7 @@ def context_bootstrap(req: ContextBootstrapRequest, request: Request) -> Context
     response_model=ContextIngestResponse,
     dependencies=[Depends(require_auth)],
 )
-def context_ingest(req: ContextIngestRequest) -> ContextIngestResponse:
+def context_ingest(req: ContextIngestRequest, request: Request) -> ContextIngestResponse:
     """Single-message ingest: raw ``insert_message`` + embed-after-commit.
 
     Без полного sync_turn-stack'а (D5 Phase B) — gatekeeper / auto-link /
@@ -133,6 +133,7 @@ def context_ingest(req: ContextIngestRequest) -> ContextIngestResponse:
         return ContextIngestResponse(ok=True, ingested=False, memory_id=None)
 
     session = registry.get(req.agent_id)
+    registry.note_activity(request, req.agent_id)
     mid = session.core.ingest_single_message(
         role=req.message.role,
         content=req.message.content,
@@ -150,7 +151,7 @@ def context_ingest(req: ContextIngestRequest) -> ContextIngestResponse:
     response_model=ContextIngestBatchResponse,
     dependencies=[Depends(require_auth)],
 )
-def context_ingest_batch(req: ContextIngestBatchRequest) -> ContextIngestBatchResponse:
+def context_ingest_batch(req: ContextIngestBatchRequest, request: Request) -> ContextIngestBatchResponse:
     """Целый turn после run'а — pairwise ``sync_turn``.
 
     Группируем ``messages`` в смежные (user, assistant) пары и для каждой
@@ -164,6 +165,7 @@ def context_ingest_batch(req: ContextIngestBatchRequest) -> ContextIngestBatchRe
     """
 
     session = registry.get(req.agent_id)
+    registry.note_activity(request, req.agent_id)
     target_session = req.session_id or ""
 
     pending_user: str | None = None
@@ -260,7 +262,7 @@ def context_dispose(req: ContextDisposeRequest) -> ContextDisposeResponse:
     response_model=ContextAssembleResponse,
     dependencies=[Depends(require_auth)],
 )
-def context_assemble(req: ContextAssembleRequest) -> ContextAssembleResponse:
+def context_assemble(req: ContextAssembleRequest, request: Request) -> ContextAssembleResponse:
     """Сборка геометрии входа на model run для **runtime** channel'а.
 
     Использует ``StyxComposer.assemble_for_runtime`` (волна 26.7) —
@@ -291,6 +293,7 @@ def context_assemble(req: ContextAssembleRequest) -> ContextAssembleResponse:
     """
 
     session = registry.get(req.agent_id)
+    registry.note_activity(request, req.agent_id)
     composer = _get_or_create_composer(session)
     result = composer.assemble_for_runtime(
         list(req.messages),

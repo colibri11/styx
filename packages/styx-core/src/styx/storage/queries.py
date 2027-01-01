@@ -2428,11 +2428,11 @@ class AgentScopedQueries:
         - embedding IS NOT NULL
         Сортировка по created_at ASC.
 
-        Returns dicts с {id, embedding} (embedding raw — caller парсит
+        Returns dicts с {id, embedding, created_at} (embedding raw — caller парсит
         через parse_vector).
         """
         sql = (
-            "SELECT id, embedding FROM memories "
+            "SELECT id, embedding, created_at FROM memories "
             "WHERE agent_id = %s "
             "  AND created_at >= %s AND created_at <= %s "
             "  AND superseded_by IS NULL "
@@ -2442,7 +2442,7 @@ class AgentScopedQueries:
             "       ('validated_act_residue','validated_transform') "
             "       OR line_status='active') "
             "  AND embedding IS NOT NULL "
-            "ORDER BY created_at ASC"
+            "ORDER BY created_at ASC, id"
         )
         with self._conn.cursor(row_factory=dict_row) as cur:
             cur.execute(sql, (self._agent_id, window_from, window_to))
@@ -2490,13 +2490,13 @@ class AgentScopedQueries:
     ) -> list[dict]:
         """SELECT N memories по PK для handler'а. Filter agent_id +
         IN list. Возвращает [{id, content, kind, kind_src,
-        visibility, superseded_by, embedding}] в порядке payload'а
+        visibility, superseded_by, embedding, created_at}] в порядке payload'а
         (как memorybox)."""
         if not memory_ids:
             return []
         sql = (
             "SELECT id, content, kind, kind_src, visibility, memory_domain, line_eligible, "
-            "       superseded_by, embedding,line_provenance,line_status,causal_node_hash "
+            "       superseded_by, embedding,line_provenance,line_status,causal_node_hash,created_at "
             "  FROM memories "
             " WHERE id = ANY(%s) AND agent_id = %s "
             "   AND (line_provenance NOT IN "

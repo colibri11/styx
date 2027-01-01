@@ -36,6 +36,7 @@ def run_relation_decay(
     *,
     decay_rate: float = DEFAULT_DECAY_RATE,
     idle_threshold_days: int = DEFAULT_IDLE_THRESHOLD_DAYS,
+    only_agent: str | None = None,
 ) -> RelationDecayResult:
     """UPDATE co_retrieved рёбра у которых last_reinforced устарело.
 
@@ -51,8 +52,11 @@ def run_relation_decay(
             " WHERE relation = 'co_retrieved' "
             "   AND weight > 1.0 "
             "   AND (metadata->>'last_reinforced')::timestamptz "
-            "       < now() - make_interval(days => %s)",
-            (decay_rate, idle_threshold_days),
+            "       < now() - make_interval(days => %s) "
+            "   AND (%s::text IS NULL OR (source_type='memory' AND target_type='memory' "
+            "     AND EXISTS (SELECT FROM memories WHERE id=relations.source_id AND agent_id=%s) "
+            "     AND EXISTS (SELECT FROM memories WHERE id=relations.target_id AND agent_id=%s)))",
+            (decay_rate, idle_threshold_days, only_agent, only_agent, only_agent),
         )
         decayed = cur.rowcount or 0
 

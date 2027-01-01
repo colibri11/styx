@@ -116,3 +116,48 @@ def test_no_correction_for_unrelated_errors(monkeypatch):
 def test_no_correction_after_deadline(monkeypatch):
     calls, result = _run_reduction(monkeypatch, ['"bad"'], timeout=3)
     assert len(calls) == 1 and result["status"] == "invalid"
+
+
+def test_registered_routing_only_for_own_tasks():
+    from styx_hermes import plugin
+    registered = {}
+    ctx = SimpleNamespace(
+        register_auxiliary_task=lambda key, **spec: registered.update({key: spec}),
+        register_hook=lambda *args: None,
+    )
+    plugin.register(ctx)
+    assert registered["styx_dialogue"]["inherit_from"] == "styx_memory"
+    assert registered["styx_reduction"]["inherit_from"] == "styx_memory"
+    calls = []
+    llm = SimpleNamespace(complete_structured=lambda **kw: (
+        calls.append(kw) or SimpleNamespace(parsed={"ok": True})
+    ))
+    client = SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(
+        status_code=200, raise_for_status=lambda: None))
+    for typ in ["dialogue_batch_consolidation", "act_residue_reduction", "untrusted", None]:
+        _execute(client, "http://localhost", "a", llm, {
+            "request_id": "r", "json_schema": None, "timeout_s": 20,
+            "messages": [], "task_type": typ,
+        })
+    assert [kw["task"] for kw in calls] == [
+        "styx_dialogue", "styx_reduction", "styx_memory", "styx_memory",
+    ]
+
+
+def test_standalone_uses_one_bound_profile_without_chat(monkeypatch):
+    from styx_hermes import host_model
+    from hermes_cli import env_loader
+    import sys
+
+    captured = []
+    env = {"STYX_HOST_EXECUTOR":"standalone", "STYX_HOST_MODEL_TOKEN":"token",
+           "STYX_DAEMON_URL":"http://localhost/"}
+    monkeypatch.setattr(host_model, "profile_value", env.get)
+    monkeypatch.setattr(host_model, "profile_key", lambda: "home")
+    monkeypatch.setattr(env_loader, "load_hermes_dotenv", lambda: None)
+    monkeypatch.setattr(host_model, "_profile_llm", lambda: "llm")
+    monkeypatch.setattr(host_model, "_poll", lambda *a, **kw: captured.append((a,kw)))
+    monkeypatch.setattr(sys, "argv", ["styx-hermes-executor", "--agent-id", "bound"])
+    host_model.start_for_turn(None, "unused")
+    host_model.main()
+    assert captured == [((("home", "bound", "http://localhost"), "llm", "token"), {"standalone":True})]

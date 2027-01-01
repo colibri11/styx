@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Request, HTTPException
 
 from styx.http import registry
 from styx.http.auth import require_auth
@@ -65,8 +65,9 @@ def observe(req: CognitionObserveRequest) -> CognitionObserveResponse:
     response_model=CognitionPreturnResponse,
     dependencies=[Depends(require_auth)],
 )
-def preturn(req: CognitionPreturnRequest) -> CognitionPreturnResponse:
+def preturn(req: CognitionPreturnRequest, request: Request) -> CognitionPreturnResponse:
     session = registry.get(req.agent_id)
+    registry.note_activity(request, req.agent_id)
     payload = req.model_dump(exclude={"agent_id"})
     try:
         result = session.core.cognition_preturn(**payload)
@@ -89,8 +90,9 @@ def preturn(req: CognitionPreturnRequest) -> CognitionPreturnResponse:
     response_model=CognitionCommitResponse,
     dependencies=[Depends(require_auth)],
 )
-def commit(req: CognitionCommitRequest) -> CognitionCommitResponse:
+def commit(req: CognitionCommitRequest, request: Request) -> CognitionCommitResponse:
     session = registry.get(req.agent_id)
+    registry.note_activity(request, req.agent_id)
     payload = req.model_dump(exclude={"agent_id"})
     try:
         result = session.core.cognition_commit(**payload)
@@ -104,8 +106,11 @@ def commit(req: CognitionCommitRequest) -> CognitionCommitResponse:
     response_model=CognitionReadyClaimResponse,
     dependencies=[Depends(require_auth)],
 )
-def claim_ready(req: CognitionReadyClaimRequest) -> CognitionReadyClaimResponse:
+def claim_ready(req: CognitionReadyClaimRequest, request: Request) -> CognitionReadyClaimResponse:
     session = registry.get(req.agent_id)
+    if registry.is_sleeping(request, req.agent_id):
+        # Leave autonomous events unleased until the agent wakes.
+        return CognitionReadyClaimResponse()
     try:
         result = session.core.cognition_ready_claim(
             **req.model_dump(exclude={"agent_id"})

@@ -28,9 +28,10 @@ INSERT новых memories с ``kind_src='dialogue_batch_consolidation'``
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from styx.emotional.sentiment_batch import SentimentBatchMetrics, average_vads
@@ -52,10 +53,12 @@ from styx.engine.store_routing import (
     StoreRoutingConfig,
     route_long_content,
 )
+from styx.host_model import HostModelUnavailable
 from styx.llm import OllamaTerminalError
 from styx.observability.logging import log_event
 from styx.storage.queries import (
     AgentScopedQueries,
+    get_batch_state,
     set_batch_state,
 )
 from styx.workers.runtime import Handler, HandlerContext, HandlerResult, LlmTask
@@ -487,6 +490,16 @@ def create_dialogue_batch_handler(
         agent_id = payload.agent_id
         queries = AgentScopedQueries(ctx.conn, agent_id)
 
+        # Queues from older versions can contain many overlapping windows.
+        # Never move the committed cursor backwards or pay for a covered prefix.
+        state = get_batch_state(ctx.conn, agent_id) or {}
+        if state.get("last_message_created_at"):
+            cursor = _dt.datetime.fromisoformat(state["last_message_created_at"])
+            if cursor >= payload.window_to:
+                return HandlerResult(result={"skipped": "already_covered"})
+            if payload.window_from is None or payload.window_from < cursor:
+                payload = replace(payload, window_from=cursor, with_overlap=False)
+
         rows = queries.select_dialogue_window(
             window_from=payload.window_from
             or _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc),
@@ -529,29 +542,38 @@ def create_dialogue_batch_handler(
         # Подготовить все chunk results ДО открытия транзакции — LLM
         # вызовы занимают секунды, не держим pg locks.
         outcomes: list[ChunkOutcome] = []
+        # The task owns a frozen window. Only checkpoint validated fields, never
+        # the transcript, prompts or arbitrary provider output. If the source
+        # changes before resumption, discard the mismatching prefix.
+        window_id = hashlib.sha256(window_text.encode()).hexdigest()
+        prior = task.partial or {}
+        saved = prior.get("chunks", []) if prior.get("window_id") == window_id else []
         for i, chunk in enumerate(chunks):
-            user_prompt = build_user_prompt(chunk, memory_context, user_only_vad_section)
-            try:
-                raw = ctx.llm.chat_json(
-                    messages=[
+            if ctx.check_phase:
+                ctx.check_phase()
+            if i < len(saved):
+                parsed = _validate_batch_response(saved[i])
+            else:
+                user_prompt = build_user_prompt(chunk, memory_context, user_only_vad_section)
+                try:
+                    raw = ctx.llm.chat_json(messages=[
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_prompt},
-                    ],
-                )
-            except Exception as exc:
-                log.warning(
-                    "batch consolidation: LLM call упал на chunk %d/%d: %s",
-                    i + 1, len(chunks), exc,
-                )
-                raise
-
-            try:
-                parsed = _validate_batch_response(raw)
-            except ValueError as exc:
-                metrics.record_schema_error()
-                raise OllamaTerminalError(
-                    f"schema_mismatch на chunk {i}: {exc}", exc,
-                )
+                    ])
+                except HostModelUnavailable as exc:
+                    log.info("dialogue task=%s chunk=%d/%d deferred reason=%s",
+                             task.id, i + 1, len(chunks), exc)
+                    raise
+                try:
+                    parsed = _validate_batch_response(raw)
+                except ValueError as exc:
+                    metrics.record_schema_error()
+                    raise OllamaTerminalError(
+                        f"schema_mismatch на chunk {i}: {exc}", exc,
+                    )
+                if ctx.checkpoint and (len(chunks) > 1 or ctx.check_phase):
+                    saved.append(asdict(parsed))
+                    ctx.checkpoint({"window_id": window_id, "chunks": saved})
 
             if parsed.skip:
                 outcomes.append(ChunkOutcome(
@@ -573,6 +595,9 @@ def create_dialogue_batch_handler(
                 ),
                 vad=parsed.vad,
             ))
+
+        if ctx.check_phase:
+            ctx.check_phase()
 
         # Average VAD across chunks (включая skip-chunks с непустым vad —
         # skip про память, не про эмоции).

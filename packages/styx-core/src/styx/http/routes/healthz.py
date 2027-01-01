@@ -99,7 +99,7 @@ def inference_status(config: StyxConfig, broker: HostModelBroker | None = None) 
     else:
         embedding_ok = _ping_ollama(embedding_url)
 
-    available = len(broker.available_agents()) if broker is not None else 0
+    available = len(broker.ready_agents()) if broker is not None else 0
     if config.llm_backend == "host":
         generation_ok = available > 0
     elif config.llm_backend == "openai":

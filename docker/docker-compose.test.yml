@@ -109,6 +109,7 @@ services:
       STYX_LLM_BACKEND: "${STYX_LLM_BACKEND:-host}"
       STYX_MODEL_DIR: /opt/styx-models
       STYX_HOST_MODEL_TOKENS:
+      STYX_SLEEP:
       STYX_EMBEDDING_PROFILES:
       STYX_EMBEDDING_URL:
       STYX_EMBEDDING_API_KEY:
@@ -184,6 +185,7 @@ services:
     environment:
       HERMES_HOME: /opt/data
       STYX_HOST_MODEL_TOKEN:
+      STYX_HOST_EXECUTOR:
       HERMES_UID: "${HERMES_UID:-10000}"
       HERMES_GID: "${HERMES_GID:-10000}"
       # styx-hermes plugin берёт URL и токен через ENV.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from styx.http import registry
 from styx.http.auth import require_auth
@@ -16,8 +16,9 @@ router = APIRouter()
     response_model=SyncTurnResponse,
     dependencies=[Depends(require_auth)],
 )
-def sync_turn(req: SyncTurnRequest) -> SyncTurnResponse:
+def sync_turn(req: SyncTurnRequest, request: Request) -> SyncTurnResponse:
     session = registry.get(req.agent_id)
+    registry.note_activity(request, req.agent_id)
     session.core.sync_turn(
         user_content=req.user_content,
         assistant_content=req.assistant_content,

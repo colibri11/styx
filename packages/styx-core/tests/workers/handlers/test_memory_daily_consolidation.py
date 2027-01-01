@@ -236,6 +236,20 @@ def test_handler_skip_branch(db, rate_limit) -> None:
     assert llm.calls == 1
 
 
+def test_review_changes_preserves_time_order(db, rate_limit):
+    ids = _seed_memories(db, "alpha", 3)
+    for i, mid in enumerate(ids):
+        db.execute("UPDATE memories SET created_at=now()+make_interval(days=>%s) WHERE id=%s", (i, mid))
+    task = _make_task(agent_id="alpha", memory_ids=list(reversed(ids)))
+    task.payload["review_changes"] = True
+    llm = _ScriptedChat({"skip": True, "skip_reason": "different decisions"})
+    result = create_memory_daily_consolidation_handler()(task, _ctx(db, llm, rate_limit))
+    assert result.skipped_by_llm
+    system, user = llm.captured[0]
+    assert "Порядок записи сам по себе" in system["content"]
+    assert user["content"].index("мемка 0") < user["content"].index("мемка 2")
+
+
 # ── Merged path ──────────────────────────────────────────────────────
 
 

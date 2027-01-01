@@ -1,9 +1,13 @@
 # styx-hermes
 
-Версия пакета: **1.8.7**, совместно с `styx-core 1.10.2`.
-Репозиторный релиз: [`v1.0.25`](https://github.com/colibri11/styx/releases/tag/v1.0.25).
+Версия пакета: **1.9.0**, совместно с `styx-core 1.11.0`.
+Репозиторный релиз: [`v1.0.26`](https://github.com/colibri11/styx/releases/tag/v1.0.26).
 Адаптер проверен с Hermes Agent **v1.1.2**; при смене host-версии нужен
 повторный drift-check.
+
+[Выбор модели по типу задачи и ночной исполнитель](https://github.com/colibri11/styx/blob/v1.0.26/docs/SLEEP.md).
+Слоты наследуют `auxiliary.styx_memory`. Команда `styx-hermes-executor`
+обслуживает один профиль без открытого чата.
 
 Тонкая Hermes-обёртка для styx-core. Регистрирует слоты Hermes
 (`MemoryProvider`, три `Transport`, `pre_llm_call` и `post_llm_call` hooks)

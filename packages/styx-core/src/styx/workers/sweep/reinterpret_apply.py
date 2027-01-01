@@ -72,12 +72,13 @@ def run_reinterpret_apply_sweep(
     conn: psycopg.Connection,
     *,
     now: _dt.datetime | None = None,
+    only_agent: str | None = None,
 ) -> SweepSummary:
     """Один проход sweeper'а. Возвращает summary. Не делает rollback —
     psycopg3 `conn.transaction()` per row делает atomic block.
     """
     summary = SweepSummary()
-    agents = list_subject_agents(conn)
+    agents = [only_agent] if only_agent else list_subject_agents(conn)
     for agent_id in agents:
         # Fast-path skip — owner в активном turn'е.
         if turn_state.is_active(agent_id, now=now):

@@ -86,6 +86,7 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
         host_model_broker=broker,
         host_model_only=config.llm_backend == "host",
         host_model_timeout_s=config.llm_timeout_s,
+        sleep_schedule=config.sleep,
         embedding_config=config,
         inference_activity=activity,
     )
@@ -211,7 +212,7 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
 
     # Wave 21 — Hebbian relation decay. Раз в час уменьшает weight
     # 'co_retrieved' рёбер с last_reinforced > idle_days. Floor 1.0.
-    if config.relation_decay_enabled:
+    if config.relation_decay_enabled and not config.sleep:
         from styx.workers.sweep.relation_decay import run_relation_decay
 
         decay_rate = config.relation_decay_rate
@@ -232,6 +233,13 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
         )
 
     # Wave 22 — reinterpret_merge handler + apply-sweeper.
+    if config.sleep:
+        from styx.workers.sleep_cycle import sleep_tick
+
+        worker.register_periodic_task(
+            "sleep_cycle", interval_s=15, fn=lambda conn: sleep_tick(conn, config),
+        )
+
     if config.reinterpret_enabled:
         from styx.workers.handlers.reinterpret_merge import (
             REINTERPRET_MERGE_TASK_TYPE,
@@ -252,11 +260,12 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
             run_reinterpret_apply_sweep(conn)
             conn.commit()
 
-        worker.register_periodic_task(
-            "reinterpret_apply_sweeper",
-            interval_s=config.reinterpret_apply_tick_s,
-            fn=_reinterpret_apply_tick,
-        )
+        if not config.sleep:
+            worker.register_periodic_task(
+                "reinterpret_apply_sweeper",
+                interval_s=config.reinterpret_apply_tick_s,
+                fn=_reinterpret_apply_tick,
+            )
 
     # Wave 22 — memory_daily_consolidation handler + scheduler + apply-sweeper.
     if config.memory_consolidation_enabled:
@@ -282,21 +291,23 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
             )
             conn.commit()
 
-        worker.register_periodic_task(
-            "memory_consolidation_scheduler",
-            interval_s=config.memory_consolidation_tick_s,
-            fn=_memory_consolidation_scheduler_tick,
-        )
+        if not config.sleep:
+            worker.register_periodic_task(
+                "memory_consolidation_scheduler",
+                interval_s=config.memory_consolidation_tick_s,
+                fn=_memory_consolidation_scheduler_tick,
+            )
 
         def _memory_consolidation_apply_tick(conn) -> None:
             run_memory_consolidation_apply_sweep(conn)
             conn.commit()
 
-        worker.register_periodic_task(
-            "memory_consolidation_apply_sweeper",
-            interval_s=config.memory_consolidation_apply_tick_s,
-            fn=_memory_consolidation_apply_tick,
-        )
+        if not config.sleep:
+            worker.register_periodic_task(
+                "memory_consolidation_apply_sweeper",
+                interval_s=config.memory_consolidation_apply_tick_s,
+                fn=_memory_consolidation_apply_tick,
+            )
 
     # Wave 40 — conservative semantic forgetting.  Disabled by default;
     # when enabled it is still gated by idle-agent, ready-carrier, age,
@@ -316,11 +327,12 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
             if summary.applied_operations or summary.errors:
                 log.info("causal forgetting sweep: %s", summary)
 
-        worker.register_periodic_task(
-            "causal_forgetting_sweeper",
-            interval_s=config.causal_forgetting_tick_s,
-            fn=_causal_forgetting_tick,
-        )
+        if not config.sleep:
+            worker.register_periodic_task(
+                "causal_forgetting_sweeper",
+                interval_s=config.causal_forgetting_tick_s,
+                fn=_causal_forgetting_tick,
+            )
 
     # Defect-fix A — async embed chunks большого документа. file-ingest
     # большого документа INSERT'ит chunks с embedding=NULL и enqueue'ит

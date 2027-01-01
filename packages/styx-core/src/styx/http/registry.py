@@ -18,7 +18,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from fastapi import HTTPException
+import psycopg
+from fastapi import HTTPException, Request
+
+from styx import sleep
 
 
 @dataclass
@@ -86,3 +89,22 @@ def reset_all() -> None:
     """Очистить registry. Для тестов и daemon shutdown."""
     with _LOCK:
         _REGISTRY.clear()
+
+
+def note_activity(request: Request, agent_id: str) -> None:
+    """Called only after authentication and registry lookup. Never wait for inference."""
+    config = request.app.state.config
+    if config.sleep:
+        with psycopg.connect(config.database_url) as conn:
+            sleep.mark_activity(conn, agent_id)
+        broker = request.app.state.host_model_broker
+        if broker:
+            broker.wake(agent_id)
+
+
+def is_sleeping(request: Request, agent_id: str) -> bool:
+    config = request.app.state.config
+    if not config.sleep:
+        return False
+    with psycopg.connect(config.database_url) as conn:
+        return sleep.phase(conn, agent_id, config.sleep) == "sleep"

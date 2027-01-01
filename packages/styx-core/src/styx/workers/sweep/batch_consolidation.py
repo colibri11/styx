@@ -148,6 +148,7 @@ def maybe_schedule(
     *,
     at: _dt.datetime,
     config: BatchSchedulerConfig,
+    flush: bool = False,
 ) -> bool:
     """Атомарно проверить триггер и поставить task. True если поставлен.
 
@@ -155,9 +156,18 @@ def maybe_schedule(
     постановки при гонке. Caller (scheduler tick) делает commit; на
     rollback'е state не продвигается, следующий tick попробует снова.
     """
+    # The cursor advances only after the handler commits. Do not enqueue
+    # overlapping windows while the first one waits for an idle executor.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                 ("styx-batch:" + agent_id,))
+    if conn.execute(
+        "SELECT 1 FROM llm_tasks WHERE task_type=%s AND payload->>'agent_id'=%s "
+        "AND status IN ('pending','running') LIMIT 1", (DIALOGUE_BATCH_TASK_TYPE, agent_id),
+    ).fetchone():
+        return False
     state = get_batch_state(conn, agent_id)
     check = run_trigger_check(conn, agent_id, state)
-    if not trigger_satisfied(check, config=config):
+    if not check.new_msg_count or (not flush and not trigger_satisfied(check, config=config)):
         return False
 
     window_from_iso = (

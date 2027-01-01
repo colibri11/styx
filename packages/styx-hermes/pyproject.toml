@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "styx-hermes"
-version = "1.8.7"
+version = "1.9.0"
 description = "Styx как плагин Hermes Agent — тонкий HTTP-клиент к styx-core daemon."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,7 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "Сергей Сомаров", email = "somarov@gmail.com" }]
 keywords = ["hermes", "agent", "plugin", "styx"]
 dependencies = [
-    "styx-core==1.10.2",
+    "styx-core==1.11.0",
     "requests>=2.32",
     "pyyaml>=6.0",
     "jsonschema>=4.18",
@@ -22,6 +22,7 @@ dependencies = [
 dev = ["pytest>=8.0"]
 
 [project.scripts]
+styx-hermes-executor = "styx_hermes.host_model:main"
 styx-hermes-setup = "styx_hermes.setup_cli:main"
 
 # Entry-point для general plugin (два Transport + pre_llm_call hook).

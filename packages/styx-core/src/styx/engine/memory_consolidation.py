@@ -94,6 +94,7 @@ def build_clusters(
     cosine_threshold: float = DEFAULT_CLUSTER_COSINE,
     min_size: int = DEFAULT_CLUSTER_MIN_SIZE,
     max_size: int = DEFAULT_CLUSTER_MAX_SIZE,
+    seed_ids: set[uuid.UUID] | None = None,
 ) -> list[Cluster]:
     """Greedy clustering. Buklv'ный port memorybox `buildClusters`.
 
@@ -113,7 +114,7 @@ def build_clusters(
     taken: set[uuid.UUID] = set()
 
     for seed in items:
-        if seed.id in taken:
+        if seed.id in taken or (seed_ids is not None and seed.id not in seed_ids):
             continue
         cluster_members: list[uuid.UUID] = [seed.id]
         taken.add(seed.id)

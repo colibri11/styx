@@ -15,9 +15,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 # Системные deps: psycopg[binary] идёт с собственными бинарниками,
 # но libpq-dev иногда нужен для transitive build. uv ставится из pip.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential \
         libpq-dev \
+        tzdata \
         curl \
     && rm -rf /var/lib/apt/lists/*
 

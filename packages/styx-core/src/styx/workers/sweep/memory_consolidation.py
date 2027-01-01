@@ -90,15 +90,22 @@ def _maybe_run_for_agent(
     *,
     at: _dt.datetime,
     config: MemoryConsolidationConfig,
+    sleep_plan: bool = False,
+    through: _dt.datetime | None = None,
+    coverage_start: _dt.datetime | None = None,
 ) -> int:
     """Один проход scheduler'а на agent. Возвращает кол-во enqueued."""
     state = get_memory_daily_state(conn, agent_id)
-    if not cooldown_elapsed(state, at, hours=config.cooldown_hours):
+    if not sleep_plan and not cooldown_elapsed(state, at, hours=config.cooldown_hours):
         return 0
 
     queries = AgentScopedQueries(conn, agent_id)
     window_from = at - _dt.timedelta(days=config.window_days)
     window_to = at - _dt.timedelta(hours=config.window_tail_hours)
+    if sleep_plan:
+        window_to = at
+        if through or coverage_start:
+            window_from = min(window_from, through or coverage_start)
     rows = queries.select_consolidation_window(
         window_from=window_from, window_to=window_to,
     )
@@ -109,13 +116,17 @@ def _maybe_run_for_agent(
         if emb and len(emb) > 0:
             items.append(ClusterCandidate(id=r["id"], embedding=emb))
 
+    # Only fresh seeds can open a new cluster. Older items remain available
+    # as context without triggering another model call on their own.
+    fresh_ids = ({r["id"] for r in rows if r["created_at"] > through}
+                 if through is not None else None)
     clusters = build_clusters(
         items,
         cosine_threshold=config.cosine_threshold,
         min_size=config.min_cluster_size,
         max_size=config.max_cluster_size,
+        seed_ids=fresh_ids,
     )
-
     enqueued = 0
     for cluster in clusters:
         try:
@@ -123,6 +134,8 @@ def _maybe_run_for_agent(
                 "agent_id": agent_id,
                 "memory_ids": [str(mid) for mid in cluster.member_ids],
             }
+            if sleep_plan:
+                payload["review_changes"] = True
             task_id = enqueue_llm_task(
                 conn,
                 task_type=MEMORY_DAILY_CONSOLIDATION_TASK_TYPE,
@@ -133,6 +146,8 @@ def _maybe_run_for_agent(
             )
             enqueued += 1
         except Exception as exc:  # noqa: BLE001
+            if sleep_plan:
+                raise  # Roll back the whole plan, never advance a partial boundary.
             log.warning(
                 "memory_consolidation enqueue failed agent=%s cluster=%r: %s",
                 agent_id, cluster.member_ids, exc,
@@ -143,7 +158,8 @@ def _maybe_run_for_agent(
         "last_window_to": at.isoformat(),
         "last_enqueued": enqueued,
     }
-    set_memory_daily_state(conn, agent_id, new_state)
+    if not sleep_plan:
+        set_memory_daily_state(conn, agent_id, new_state)
     return enqueued
 
 
@@ -178,10 +194,11 @@ def run_memory_consolidation_apply_sweep(
     conn: psycopg.Connection,
     *,
     now: _dt.datetime | None = None,
+    only_agent: str | None = None,
 ) -> SweepSummary:
     """Один проход apply-sweeper'а. Возвращает summary."""
     summary = SweepSummary()
-    agents = list_subject_agents(conn)
+    agents = [only_agent] if only_agent else list_subject_agents(conn)
     for agent_id in agents:
         if turn_state.is_active(agent_id, now=now):
             continue
