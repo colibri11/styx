@@ -22,14 +22,15 @@ import json
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from graphlib import CycleError
 from typing import Any, Iterable, Literal, Mapping, Sequence, TypedDict
 
 from styx.engine import will
-from styx.engine.causal_graph import causal_edge_hash
+from styx.engine.causal_graph import active_predecessors, causal_edge_hash
 
 ProjectionStatus = Literal["empty", "provisional", "ready", "degraded"]
 
-ALGORITHM_VERSION = "causal_carrier_v2"
+ALGORITHM_VERSION = "causal_carrier_v3"
 DEFAULT_MAX_SUPPORTS = 8
 DEFAULT_MAX_CARRIER_CHARS = 6_000
 DEFAULT_MAX_EXCERPT_CHARS = 600
@@ -90,6 +91,7 @@ class CausalCarrierProjection(TypedDict):
     root_coverage_hash: str
     root_count: int
     covered_node_count: int
+    causal_frontier: list[str]
     carrier_text: str
     supports: list[CarrierSupport]
     continuation: dict[str, Any]
@@ -489,13 +491,13 @@ def _topological_order(
 
 
 def _semantic_frontier(
-    traces: Sequence[_Trace], unique: Mapping[str, _Trace]
+    traces: Sequence[_Trace], unique: Mapping[str, _Trace],
+    reductions: set[tuple[str, str]],
 ) -> tuple[list[_Trace], dict[str, frozenset[str]]]:
     """Return roots whose text carries the retained line and their ancestry.
 
-    A predecessor edge is semantic reduction ancestry only when its child is a
-    validated reduction node.  Ordinary causal succession never implies that a
-    later residue summarizes an earlier one.
+    Only direct, validated reduction edges establish subsumption. A retained
+    or projected predecessor orders two roots but remains independently visible.
     """
 
     cache: dict[str, frozenset[str]] = {}
@@ -514,6 +516,8 @@ def _semantic_frontier(
             and trace.causal_role in REDUCTION_CAUSAL_ROLES
         ):
             for predecessor_id in trace.predecessor_ids:
+                if (predecessor_id, trace.trace_id) not in reductions:
+                    continue
                 predecessor = unique.get(predecessor_id)
                 # Quarantined history cannot be silently promoted by a newer
                 # residue.  It remains a separate quoted frontier root until
@@ -846,6 +850,7 @@ def build_causal_carrier(
     rows: Iterable[Mapping[str, Any]],
     *,
     edges: Iterable[Mapping[str, Any]] = (),
+    superseded_hashes: Mapping[str, str] | None = None,
     max_supports: int = DEFAULT_MAX_SUPPORTS,
     max_carrier_chars: int = DEFAULT_MAX_CARRIER_CHARS,
     max_excerpt_chars: int = DEFAULT_MAX_EXCERPT_CHARS,
@@ -859,8 +864,8 @@ def build_causal_carrier(
     ``root_id`` (an opaque line-root coordinate) and ``causal_role``; storage
     aliases ``residue_predecessors``, ``residue_line_root_hash`` and
     ``residue_causal_role`` are accepted.  Ordinary predecessor edges order the
-    line.  Only an allowlisted validated reduction role establishes semantic
-    reduction ancestry.
+    line. Superseded nodes contribute only hashes for checking the open
+    edges that connect live nodes. They never supply text or forecast points.
     """
 
     if max_supports < 1:
@@ -876,14 +881,19 @@ def build_causal_carrier(
         _text(row.get("id")) for row in row_list
         if _text(row.get("line_status")) in {"", "active"}
     }
-    active_node_hashes = {
+    superseded = superseded_hashes or {}
+    node_hashes = {
         _text(row.get("id")): _text(row.get("causal_node_hash"))
         for row in row_list
         if _text(row.get("id")) in active_ids
         and _text(row.get("causal_node_hash"))
     }
+    if active_ids.intersection(superseded):
+        raise ValueError("a node cannot be both active and superseded")
+    node_hashes.update(superseded)
+    reductions: set[tuple[str, str]] = set()
     predecessor_map: dict[str, set[str]] = {}
-    active_edges: list[dict[str, Any]] = []
+    validated_edge_count = 0
     edge_integrity_error_count = 0
     seen_edges: set[tuple[str, str, str]] = set()
     for edge in edge_list:
@@ -891,8 +901,8 @@ def build_causal_carrier(
         target = _text(edge.get("target_memory_id") or edge.get("target_id"))
         relation = _text(edge.get("transform") or edge.get("relation"))
         coordinate = (source, target, relation)
-        source_hash = active_node_hashes.get(source)
-        target_hash = active_node_hashes.get(target)
+        source_hash = node_hashes.get(source)
+        target_hash = node_hashes.get(target)
         valid = bool(
             source_hash
             and target_hash
@@ -911,11 +921,25 @@ def build_causal_carrier(
             edge_integrity_error_count += 1
             continue
         predecessor_map.setdefault(target, set()).add(source)
-        active_edges.append(edge)
+        validated_edge_count += 1
+        if relation in {"consolidated", "reinterpreted"}:
+            reductions.add((source, target))
+    try:
+        projected = active_predecessors(predecessor_map, superseded.keys())
+    except CycleError:
+        edge_integrity_error_count += 1
+        projected = {}
+    bridged_edge_count = sum(
+        len(sources - predecessor_map.get(target, set()))
+        for target, sources in projected.items()
+    ) if superseded else 0
+    causal_frontier = sorted(
+        (node_hashes.keys() - superseded.keys()).difference(*projected.values())
+    )
     for row in row_list:
         if _text(row.get("causal_node_hash")):
             row["predecessor_ids"] = sorted(
-                predecessor_map.get(_text(row.get("id")), set())
+                projected.get(_text(row.get("id")), set())
             )
     all_traces = sorted(
         (_normalize_trace(row) for row in row_list), key=_trace_sort_key
@@ -928,10 +952,11 @@ def build_causal_carrier(
             "projection_status": "empty",
             "projection_available": False,
             "coverage_hash": coverage_hash,
-            "coverage_count": 0,
+            "coverage_count": coverage_count,
             "root_coverage_hash": empty_root_hash,
             "root_count": 0,
             "covered_node_count": 0,
+            "causal_frontier": [],
             "carrier_text": "",
             "supports": [],
             "continuation": will.unavailable(),
@@ -966,8 +991,9 @@ def build_causal_carrier(
                 "selected_support_count": 0,
                 "rendered_root_count": 0,
                 **_text_fidelity([], 0),
+                "bridged_edge_count": bridged_edge_count,
                 "active_edge_count": len(edge_list),
-                "validated_active_edge_count": len(active_edges),
+                "validated_active_edge_count": validated_edge_count,
                 "edge_integrity_error_count": edge_integrity_error_count,
             },
         }
@@ -992,7 +1018,7 @@ def build_causal_carrier(
             trace.trace_id: frozenset({trace.trace_id}) for trace in frontier
         }
     else:
-        frontier, root_ancestry = _semantic_frontier(traces, unique)
+        frontier, root_ancestry = _semantic_frontier(traces, unique, reductions)
     root_coverage_hash = _root_coverage_hash(frontier, root_ancestry, traces)
     covered_ids = set().union(
         *(root_ancestry.get(trace.trace_id, frozenset()) for trace in frontier)
@@ -1109,6 +1135,7 @@ def build_causal_carrier(
         "root_coverage_hash": root_coverage_hash,
         "root_count": root_count,
         "covered_node_count": covered_node_count,
+        "causal_frontier": causal_frontier if not structural_errors else [],
         "carrier_text": carrier_text,
         "supports": supports,
         "technical_strength": technical_strength,
@@ -1118,8 +1145,8 @@ def build_causal_carrier(
             "query_independent": True,
             "coverage_complete": True,
             "validated_count": validated_count,
-            "quarantine_count": coverage_count - validated_count,
-            "quarantine_excluded_count": coverage_count - validated_count,
+            "quarantine_count": len(all_traces) - validated_count,
+            "quarantine_excluded_count": len(all_traces) - validated_count,
             "legacy_unknown_count": sum(
                 trace.line_provenance in LEGACY_UNKNOWN_PROVENANCE
                 for trace in all_traces
@@ -1152,12 +1179,13 @@ def build_causal_carrier(
             ),
             "semantic_root_count": root_count,
             "covered_by_reduction_count": validated_count - root_count,
+            "bridged_edge_count": bridged_edge_count,
             "root_coverage_complete": root_coverage_complete,
             "selected_support_count": len(supports),
             "rendered_root_count": rendered_count,
             **fidelity,
             "active_edge_count": len(edge_list),
-            "validated_active_edge_count": len(active_edges),
+            "validated_active_edge_count": validated_edge_count,
             "edge_integrity_error_count": edge_integrity_error_count,
         },
     }

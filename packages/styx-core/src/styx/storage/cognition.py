@@ -265,7 +265,7 @@ def ensure_will_projection(
     legacy/unfenced rows remain explicitly provisional.  Pending act
     reductions make an otherwise usable carrier visibly stale.
     """
-    from styx.engine.causal_carrier import build_causal_carrier
+    from styx.engine.causal_carrier import ALGORITHM_VERSION, build_causal_carrier
 
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -306,7 +306,9 @@ def ensure_will_projection(
             if (
                 cached is not None and cached["computation_version"] == WILL_COMPUTATION_VERSION
                 and "continuation" in (cached["carrier_payload"] or {})
-                and "root_text_status" in (cached["carrier_payload"].get("diagnostics") or {})
+                and "causal_frontier" in cached["carrier_payload"]
+                and (cached["carrier_payload"].get("diagnostics") or {}).get("algorithm_version")
+                == ALGORITHM_VERSION
             ):
                 payload = dict(cached["carrier_payload"] or {})
                 base_status = str(
@@ -355,7 +357,7 @@ def ensure_will_projection(
                     "diagnostics": payload.get("diagnostics", {}),
                     "causal_root_hash": str(state["causal_root_hash"]),
                     "causal_root_version": int(state["causal_root_version"]),
-                    "causal_frontier": list(state["causal_frontier"] or []),
+                    "causal_frontier": payload["causal_frontier"],
                     "root_coverage_hash": payload.get("root_coverage_hash", ""),
                     "root_count": int(payload.get("root_count", 0)),
                     "covered_node_count": int(
@@ -377,14 +379,19 @@ def ensure_will_projection(
             (agent_id,),
         )
         rows = list(cur.fetchall())
+        # Incoming links still end on the original node after a transform.
+        # Only retrieve its identity to verify and contract the open graph.
+        cur.execute(
+            "SELECT id,causal_node_hash FROM memories WHERE agent_id=%s "
+            "AND line_status='superseded' AND line_provenance IN "
+            "('validated_act_residue','validated_transform')",
+            (agent_id,),
+        )
+        superseded = {str(r["id"]): r["causal_node_hash"] for r in cur.fetchall()}
         cur.execute(
             "SELECT edge.source_memory_id,edge.target_memory_id,edge.transform,"
             " edge.source_node_hash,edge.target_node_hash,edge.edge_hash "
             "FROM memory_lineage edge "
-            "JOIN memories source ON source.agent_id=edge.agent_id "
-            " AND source.id=edge.source_memory_id AND source.line_status='active' "
-            "JOIN memories target ON target.agent_id=edge.agent_id "
-            " AND target.id=edge.target_memory_id AND target.line_status='active' "
             "WHERE edge.agent_id=%s AND edge.edge_provenance='validated' "
             "AND edge.valid_to_line_version IS NULL ORDER BY edge.edge_hash",
             (agent_id,),
@@ -401,6 +408,7 @@ def ensure_will_projection(
         carrier = build_causal_carrier(
             carrier_rows,
             edges=graph_edges,
+            superseded_hashes=superseded,
             max_supports=max(1, support_limit),
         )
 
@@ -434,7 +442,14 @@ def ensure_will_projection(
             and projection_available
             and carrier["coverage_count"] == len(rows) + len(graph_edges)
         )
+        # Older line_state rows may include intermediate summaries as tips.
+        # Narrow only an intact projection, leaving frozen snapshots untouched.
+        frontier = list(state["causal_frontier"] or [])
+        if carrier["diagnostics"]["bridged_edge_count"] and base_status == "ready":
+            tips = set(carrier["causal_frontier"])
+            frontier = [node for node in frontier if node in tips]
         carrier_payload = {
+            "causal_frontier": frontier,
             "base_projection_status": base_status,
             "continuation": carrier["continuation"],
             "technical_strength": carrier["technical_strength"],
@@ -514,7 +529,7 @@ def ensure_will_projection(
         "diagnostics": carrier["diagnostics"],
         "causal_root_hash": str(state["causal_root_hash"]),
         "causal_root_version": int(state["causal_root_version"]),
-        "causal_frontier": list(state["causal_frontier"] or []),
+        "causal_frontier": frontier,
         "root_coverage_hash": carrier["root_coverage_hash"],
         "root_count": carrier["root_count"],
         "covered_node_count": carrier["covered_node_count"],

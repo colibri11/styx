@@ -650,7 +650,7 @@ OpenClaw v2026.8.2
     "root_count": 3,
     "covered_node_count": 27,
     "carrier_text": "<bounded whole-line carrier>",
-    "carrier_version": "causal_carrier_v2",
+    "carrier_version": "causal_carrier_v3",
     "continuation": {
       "basis": "semantic_roots_1_based",
       "status": "insufficient",
@@ -701,7 +701,11 @@ OpenClaw v2026.8.2
 
 `will_projection` не зависит от query. `coverage_hash`/`coverage_count`
 охватывают весь live eligible set, включая quarantined legacy rows и rows без
-embedding. Текст проекции и строгая реконструкция используют активные
+embedding, и действующие проверенные связи в журнале. В `causal_carrier_v3`
+пути через замещённые записи восстанавливают порядок активных следов.
+`diagnostics.bridged_edge_count` считает дополнительные связи между ними.
+Эти связи учитываются в `causal_frontier` и не увеличивают `coverage_count`
+повторно. Текст проекции и строгая реконструкция используют активные
 `validated_act_residue` и `validated_transform`. Для векторного поиска нужен
 эмбеддинг. Архив и уже выданный снимок сохраняют предыдущие данные.
 

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from graphlib import TopologicalSorter
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
 
@@ -129,6 +131,33 @@ def _validate_hash(value: str, field: str) -> None:
         raise CausalGraphError(f"{field} must be a lowercase sha256")
 
 
+def active_predecessors(
+    incoming: dict[str, set[str]],
+    superseded: AbstractSet[str],
+    *,
+    order: Sequence[str] | None = None,
+) -> dict[str, set[str]]:
+    """Project verified paths through superseded nodes onto their live endpoints.
+
+    Stop at the first live predecessor on each path. Shared ancestry contributes
+    one link even across a diamond. Never mutate or rewrite the audit edges.
+    """
+    if not superseded:
+        return incoming
+    if order is None:
+        order = tuple(TopologicalSorter(incoming).static_order())
+    parents: dict[str, set[str]] = {}
+    for target in order:
+        live: set[str] = set()
+        for source in incoming.get(target, ()):
+            if source in superseded:
+                live.update(parents[source])
+            else:
+                live.add(source)
+        parents[target] = live
+    return {node: values for node, values in parents.items() if node not in superseded}
+
+
 def validate_graph(
     nodes: Iterable[GraphNode], edges: Iterable[GraphEdge]
 ) -> GraphValidation:
@@ -200,18 +229,11 @@ def validate_graph(
     active_ids = {
         node.node_id for node in node_list if node.line_status == "active"
     }
-    active_incoming = {node_id: set() for node_id in active_ids}
-    active_outgoing = {node_id: set() for node_id in active_ids}
-    for edge in edge_list:
-        if edge.source_id in active_ids and edge.target_id in active_ids:
-            active_outgoing[edge.source_id].add(edge.target_id)
-            active_incoming[edge.target_id].add(edge.source_id)
+    active_incoming = active_predecessors(incoming, live_ids - active_ids, order=ordered)
     roots = tuple(sorted(
         node_id for node_id in active_ids if not active_incoming[node_id]
     ))
-    frontier = tuple(
-        sorted(node_id for node_id in active_ids if not active_outgoing[node_id])
-    )
+    frontier = tuple(sorted(active_ids.difference(*active_incoming.values())))
     root_hash = graph_root_hash(node_list, edge_list)
     return GraphValidation(tuple(ordered), roots, frontier, root_hash)
 
@@ -255,17 +277,15 @@ def plan_forgetting(
     if len(remove) >= active_count:
         raise CausalGraphError("forgetting the last active node is forbidden")
 
-    predecessors: dict[str, set[str]] = {node_id: set() for node_id in by_id}
-    successors: dict[str, set[str]] = {node_id: set() for node_id in by_id}
+    incoming: dict[str, set[str]] = {node_id: set() for node_id in by_id}
     for edge in edges:
-        predecessors[edge.target_id].add(edge.source_id)
-        successors[edge.source_id].add(edge.target_id)
-
+        incoming[edge.target_id].add(edge.source_id)
+    predecessors = active_predecessors(
+        incoming, {node.node_id for node in nodes if node.line_status == "superseded"},
+    )
     boundary_successors = {
-        target
-        for removed in remove
-        for target in successors[removed]
-        if target not in remove and by_id[target].line_status == "active"
+        target for target, parents in predecessors.items()
+        if target not in remove and parents & remove and by_id[target].line_status == "active"
     }
 
     def nearest_retained(start: str) -> set[str]:
@@ -287,10 +307,9 @@ def plan_forgetting(
     replacement_pairs = {
         (predecessor, successor)
         for successor in boundary_successors
-        for removed in remove
-        if successor in successors[removed]
+        for removed in predecessors[successor] & remove
         for predecessor in nearest_retained(removed)
-        if predecessor != successor
+        if predecessor != successor and predecessor not in predecessors[successor]
     }
     close = tuple(sorted(
         edge.edge_id
@@ -413,5 +432,5 @@ __all__ = [
     "EMPTY_GRAPH_ROOT", "ForgetPlan", "GraphEdge", "GraphNode",
     "GraphValidation", "ReplacementEdge", "TransformCycleError", "TransformPlan", "canonical_hash",
     "causal_edge_hash", "causal_node_hash", "graph_root_hash",
-    "plan_forgetting", "plan_transform", "validate_graph",
+    "active_predecessors", "plan_forgetting", "plan_transform", "validate_graph",
 ]

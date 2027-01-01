@@ -114,6 +114,25 @@ def test_reinterpret_creates_successor_and_transfers_outgoing_edges() -> None:
     }
 
 
+def test_replacing_then_forgetting_middle_preserves_the_outer_chain() -> None:
+    nodes = [_node(name) for name in ("a", "b2", "c", "other")]
+    nodes += [_node(name, status="superseded") for name in ("b", "c0")]
+    edges = [
+        _edge("ab", "a", "b"),
+        _edge("bb2", "b", "b2", "reinterpreted"),
+        _edge("b2c0", "b2", "c0", "retained_rewire"),
+        _edge("c0c", "c0", "c", "consolidated"),
+    ]
+    graph = validate_graph(nodes, edges)
+    assert graph.roots == ("a", "other")
+    assert graph.frontier == ("c", "other")
+    plan = plan_forgetting(nodes, edges, ["b2"])
+    assert set(plan.close_edge_ids) == {"bb2", "b2c0"}
+    assert plan.predecessor_ids == ("a",)
+    assert plan.successor_ids == ("c",)
+    assert [(e.source_id, e.target_id) for e in plan.replacement_edges] == [("a", "c")]
+
+
 def test_consolidation_requires_complete_active_sources() -> None:
     nodes = [_node("a"), _node("b", status="superseded")]
     with pytest.raises(CausalGraphError, match="must be active"):

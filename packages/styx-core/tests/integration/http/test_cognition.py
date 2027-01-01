@@ -107,6 +107,29 @@ def test_new_preturn_uses_retained_graph_after_operation(stack, operation):
     bootstrap(agent)
     fresh = read("after")
     trajectory = fresh["will_projection"]["continuation"]
+    # Replacing B preserves A -> B' -> C. A is still a premise, not part of B'.
+    if operation == "reinterpret":
+        projection = fresh["will_projection"]
+        assert trajectory["branches"][0]["points"] == 3
+        roots = json.loads(projection["carrier_text"].splitlines()[1])["semantic_roots"]
+        assert [r[-1] for r in roots] == ["first-marker", "new-marker", "last-marker"]
+        # An installation may already have a clean v2 cache for this line.
+        with psycopg.connect(dsn) as conn:
+            conn.execute(
+                "UPDATE will_projections SET carrier_payload=jsonb_set(carrier_payload,"
+                "'{diagnostics,algorithm_version}',to_jsonb('causal_carrier_v2'::text)), "
+                "carrier_text='obsolete' WHERE agent_id=%s AND line_version=%s",
+                (agent, projection["line_version"]),
+            )
+            conn.execute(
+                "UPDATE line_state SET causal_frontier=%s::jsonb WHERE agent_id=%s",
+                (json.dumps([str(a), str(c)]), agent),
+            )
+        for key in ("upgrade", "use-upgraded-cache"):
+            upgraded = read(key)["will_projection"]
+            assert upgraded["carrier_text"] == projection["carrier_text"]
+            assert upgraded["causal_frontier"] == [str(c)]
+        assert read("before") == old
     assert trajectory != old["will_projection"]["continuation"]
     assert all(
         coord["root"] <= fresh["will_projection"]["root_count"]

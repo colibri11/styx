@@ -607,7 +607,7 @@ def test_limits_reject_unbounded_or_unrenderable_contracts() -> None:
         build_causal_carrier([], max_excerpt_chars=0)
 
 
-def test_carrier_v2_accepts_active_transform_and_hashes_nodes_plus_edges() -> None:
+def test_carrier_accepts_active_transform_and_hashes_nodes_plus_edges() -> None:
     first_hash = causal_node_hash(
         node_kind="act_residue", content="kept premise", causal_role="choice",
         predecessor_hashes=[],
@@ -653,6 +653,8 @@ def test_carrier_v2_accepts_active_transform_and_hashes_nodes_plus_edges() -> No
     assert result["coverage_count"] == 3
     assert result["covered_node_count"] == 2
     assert result["diagnostics"]["active_edge_count"] == 1
+    assert result["root_count"] == 2
+    assert "kept premise" in result["carrier_text"]
     assert "revised conclusion" in result["carrier_text"]
 
     changed_relation = [{
@@ -746,3 +748,47 @@ def test_carrier_v2_withholds_corrupt_edge_snapshot() -> None:
     assert result["carrier_text"] == ""
     assert result["coverage_count"] == 3
     assert result["diagnostics"]["edge_integrity_error_count"] == 1
+
+
+def test_superseded_diamond_orders_only_connected_live_nodes_and_validates_hidden_edges():
+    hashes = {key: hashlib.sha256(key.encode()).hexdigest() for key in "ABCxyz"}
+    rows = [
+        {
+            **_row(key, key, created_at="2026-09-02T00:00:00Z"),
+            "causal_node_hash": hashes[key],
+            "causal_node_kind": "act_residue",
+            "line_status": "active",
+        }
+        for key in "CBA"
+    ]
+    hidden = {key: hashes[key] for key in "xyz"}
+
+    def edge(a, b):
+        return {
+            "source_memory_id": a, "target_memory_id": b, "transform": "incorporated",
+            "source_node_hash": hashes[a], "target_node_hash": hashes[b],
+            "edge_hash": causal_edge_hash(
+                source_hash=hashes[a], target_hash=hashes[b], relation="incorporated",
+            ),
+        }
+
+    edges = [edge(*pair) for pair in ("Ax", "Ay", "xz", "yz", "zB")]
+    result = build_causal_carrier(rows, edges=edges, superseded_hashes=hidden)
+    assert result["projection_status"] == "ready"
+    assert result["root_count"] == 3
+    assert result["diagnostics"]["bridged_edge_count"] == 1
+    assert result["diagnostics"]["quarantine_count"] == 0
+    assert result["continuation"]["branches"][0]["points"] == 2
+    by_content = {s["excerpt"]: s["predecessor_ids"] for s in result["supports"]}
+    assert by_content == {"A": [], "B": ["A"], "C": []}
+    assert build_causal_carrier(
+        rows[::-1], edges=edges[::-1], superseded_hashes=hidden,
+    ) == result
+    for broken in (
+        [*edges, edge("z", "x")],
+        [{**edges[0], "edge_hash": "0" * 64}, *edges[1:]],
+    ):
+        bad = build_causal_carrier(rows, edges=broken, superseded_hashes=hidden)
+        assert bad["projection_status"] == "degraded"
+        assert bad["diagnostics"]["edge_integrity_error_count"]
+        assert not bad["carrier_text"] and not bad["continuation"]["branches"]
