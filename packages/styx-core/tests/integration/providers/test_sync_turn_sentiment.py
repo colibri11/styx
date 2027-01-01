@@ -21,6 +21,8 @@ def provider_env(monkeypatch: pytest.MonkeyPatch, migrated_db: str) -> str:
     monkeypatch.setenv("STYX_DATABASE_URL", migrated_db)
     # Явный rollback-mode: production default использует completed-turn
     # observer и не зеркалит peer sentiment напрямую в state.
+    # The scripted Ollama client exercises the legacy path without a host broker.
+    monkeypatch.setenv("STYX_LLM_BACKEND", "ollama")
     monkeypatch.setenv("STYX_AFFECTIVE_TRANSITION_ENABLED", "0")
     return migrated_db
 

@@ -37,7 +37,7 @@ def test_local_health_and_vectors_without_http(monkeypatch):
     local.check_local.cache_clear()
     try:
         assert healthz.inference_status(cfg) == ("unused", "ok", "down", 0)
-        broker = SimpleNamespace(available_agents=lambda: ["one"])
+        broker = SimpleNamespace(ready_agents=lambda: ["one"])
         assert healthz.inference_status(cfg, broker) == ("unused", "ok", "ok", 1)
         client = make_embedding_client(**embedding_profile(cfg).client_options())
         assert client.embed("sample") == [0.6, 0.8]+[0]*766
