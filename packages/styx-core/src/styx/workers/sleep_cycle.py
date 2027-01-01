@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 from styx import sleep
 from styx.config import StyxConfig
+from styx.storage.importance_retry import await_retry
 from styx.storage.queries import list_subject_agents
 from styx.workers.sweep.batch_consolidation import BatchSchedulerConfig, maybe_schedule
 from styx.workers.sweep.causal_forgetting import run_causal_forgetting_sweep
@@ -113,6 +114,8 @@ def _advance(conn, config, agent, now, state):
             return
         state["through"] = now.isoformat()
         state.pop("coverage_start", None)
+    if await_retry(conn, agent, cycle, now, config.llm_timeout_s):
+        return
     # Keep time-based maintenance once per scheduled night, never per nap.
     if "ticket" not in cycle and config.causal_forgetting_enabled:
         result = run_causal_forgetting_sweep(

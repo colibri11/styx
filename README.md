@@ -474,8 +474,9 @@ Ollama и OpenAI-совместимые API доступны как опции.
 
 ## Статус
 
-В релиз [`v1.0.28`](https://github.com/colibri11/styx/releases/tag/v1.0.28)
-входят `styx-core 1.13.0`, `styx-hermes 1.11.0` и плагин OpenClaw `0.9.0`.
+В релиз [`v1.0.29`](https://github.com/colibri11/styx/releases/tag/v1.0.29)
+входят `styx-core 1.13.1`, `styx-hermes 1.11.1` и плагин OpenClaw `0.9.0`.
+При ошибке формата Styx сохраняет воспоминание и может [повторить оценку важности во сне](docs/SLEEP.md#повтор-оценки-важности).
 История версий пакетов доступна в [журнале изменений](CHANGELOG.md).
 
 Styx формирует [память об объектах мира](docs/WORLD.md) отдельно для каждого агента.

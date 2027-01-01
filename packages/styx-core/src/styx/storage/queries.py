@@ -3001,7 +3001,7 @@ class AgentScopedQueries:
                 SELECT status, created_at
                   FROM llm_tasks
                  WHERE memory_id = m.id
-                   AND task_type = 'importance_scoring_from_content'
+                   AND task_type IN ('importance_scoring_from_content','importance_sleep_retry')
                  ORDER BY created_at DESC
                  LIMIT 1
               ) lt ON true
@@ -3196,7 +3196,7 @@ class AgentScopedQueries:
                 SELECT id, status, created_at, task_version
                   FROM llm_tasks
                  WHERE memory_id = m.id
-                   AND task_type = 'importance_scoring_from_content'
+                   AND task_type IN ('importance_scoring_from_content','importance_sleep_retry')
                  ORDER BY created_at DESC
                  LIMIT 1
               ) lt ON true
@@ -3360,7 +3360,7 @@ class AgentScopedQueries:
     ) -> dict[uuid.UUID, dict[str, Any]]:
         """Batch SELECT importance llm_task для каждого memory_id.
 
-        DISTINCT ON (memory_id) — последняя задача того же task_type'а.
+        DISTINCT ON (memory_id) — последняя оценка с учётом повтора во сне.
         Используется topK для заполнения llm_task_status / created_at в
         factor block'ах. Cross-agent — caller передаёт уже отфильтрованные
         memory_ids (своего агента).
@@ -3372,7 +3372,7 @@ class AgentScopedQueries:
             "       memory_id, status, created_at "
             "  FROM llm_tasks "
             " WHERE memory_id = ANY(%s::uuid[]) "
-            "   AND task_type = 'importance_scoring_from_content' "
+            "   AND task_type IN ('importance_scoring_from_content','importance_sleep_retry') "
             " ORDER BY memory_id, created_at DESC"
         )
         with self._conn.cursor(row_factory=dict_row) as cur:

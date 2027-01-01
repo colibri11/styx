@@ -159,3 +159,46 @@ def test_host_reducer_outcomes(migrated_db, monkeypatch, reply, code):
                     "WHERE task_id=%s", (child_job,),
                 ).fetchone() == ("terminal_failure", 1, "parent_terminal_failure")
         assert client.post("/agent/shutdown", json={"agent_id": "agent"}).status_code == 204
+
+
+@pytest.mark.parametrize(("status", "text", "error"), [
+    ("invalid", "private", "Host model rejected structured output"),
+    ("ok", '{"skip":true,"skip_reason":"brief"}\n{}', "schema_mismatch: unparsed_or_multiple stage=broker"),
+    ("ok", '{"skip":null}', "schema_mismatch: skip_null stage=core"),
+    ("invalid", "skip_missing", "schema_mismatch: skip_missing stage=hermes"),
+])
+def test_importance_broker_routes_recovery_and_only_accepts_fixed_errors(migrated_db, status, text, error):
+    from styx import importance_contract as contract
+    from styx import sleep
+    from styx.host_model import HostModelBroker
+    from styx.workers.sleep_cycle import sleep_tick
+
+    broker = HostModelBroker({"a": "test"})
+    config = StyxConfig(
+        database_url=migrated_db, llm_backend="host", host_model_tokens=broker.tokens,
+        sleep=sleep.SleepSchedule(), batch_consolidation_enabled=False,
+        memory_consolidation_enabled=False, reinterpret_enabled=False,
+    )
+    worker = build_worker(config, broker=broker)
+    with psycopg.connect(migrated_db, autocommit=True) as conn, ThreadPoolExecutor(1) as pool:
+        conn.execute("INSERT INTO memories(agent_id,role,kind,content) VALUES('a','user','episode','private')")
+        conn.execute("UPDATE llm_tasks SET status='failed',error='schema_mismatch: skip_missing stage=core'")
+        sleep_tick(conn, config, now=sleep.utcnow().replace(hour=3, minute=30))
+        assert broker.claim("a") is None
+        future = pool.submit(worker.process_one)
+        for _ in range(200):
+            req = broker.claim("a")
+            if req:
+                break
+            time.sleep(0.01)
+        else:
+            broker.close()
+            pytest.fail("no recovery request")
+        assert req["task_type"] == contract.TASK and req["json_schema"] == contract.SCHEMA
+        assert broker.complete("a", req["request_id"], status, text)
+        assert future.result(timeout=3)
+        assert conn.execute(
+            "SELECT status,error,result FROM llm_tasks WHERE task_type=%s", (contract.RETRY,),
+        ).fetchone() == ("failed", error, None)
+        assert not worker.process_one()
+    worker._close_conn()

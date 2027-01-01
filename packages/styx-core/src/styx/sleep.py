@@ -12,8 +12,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import psycopg
 from psycopg.types.json import Jsonb
 
-from styx import sleep_need, turn_state
+from styx import importance_contract, sleep_need, turn_state
 from styx.storage.cognition import redact_journal_text
+from styx.storage.importance_retry import cancel_pending
 
 TOOL = {
     "name": "styx_request_sleep",
@@ -39,7 +40,8 @@ TOOL = {
 }
 
 REST = ("dialogue_batch_consolidation", "usage_classification")
-NIGHT = ("reinterpret_merge", "memory_daily_consolidation")
+CONSOLIDATION = ("reinterpret_merge", "memory_daily_consolidation")
+NIGHT = (*CONSOLIDATION, importance_contract.RETRY)
 
 
 def utcnow() -> datetime:
@@ -201,6 +203,7 @@ def on_commit(conn, agent, session, act_id, status, characters, actions, platfor
 
 def finish(conn, agent, state, now, outcome):
     cycle = state.pop("cycle")
+    cancel_pending(conn, cycle)
     done = outcome == "sleep_completed"
     if done:
         if "ticket" not in cycle:
@@ -246,7 +249,7 @@ def record_progress(conn, agent, cycle, now):
             cycle["started"],
             cycle["started"],
             agent,
-            ["dialogue_batch_consolidation", "act_residue_reduction", *NIGHT],
+            ["dialogue_batch_consolidation", "act_residue_reduction", *CONSOLIDATION],
             cycle["started"],
         ),
     ).fetchone()

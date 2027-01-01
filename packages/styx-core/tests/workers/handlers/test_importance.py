@@ -171,7 +171,7 @@ class _ScriptedChat(OllamaChatClient):
         self._response = response
         self.calls = 0
 
-    def chat_json(self, messages, *, timeout_s=None, max_attempts=None):  # type: ignore[override]
+    def chat_json(self, messages, *, json_schema=None, timeout_s=None, max_attempts=None):  # type: ignore[override]
         self.calls += 1
         if isinstance(self._response, Exception):
             raise self._response
@@ -340,3 +340,72 @@ def test_handler_consumes_rate_limit_token(db) -> None:
     db.commit()
     # После handler'а rate-limit бюджет должен быть исчерпан.
     assert rate_limit.try_acquire() is False
+
+
+@pytest.mark.parametrize(
+    ("flag", "issue"),
+    [
+        ({}, "skip_missing"),
+        ({"skip": None}, "skip_null"),
+        ({"skip": "false"}, "skip_type_string"),
+        ({"skip": 0}, "skip_type_number"),
+        ({"skip": ["private"]}, "skip_type_array"),
+        ({"skip": {"private": 1}}, "skip_type_object"),
+    ],
+)
+def test_invalid_flag_is_safe_and_terminal(db, rate_limit, flag, issue):
+    raw = {
+        **flag,
+        "importance_score": 0.75,
+        "rationale": "private",
+        "signals": {
+            "has_specific_facts": True,
+            "self_reference": True,
+            "emotional_weight": 0.2,
+            "declarative": True,
+            "abstraction_level": "concrete",
+        },
+    }
+    with pytest.raises(ValueError, match=f"^{issue}$"):
+        _validate_importance_response(raw)
+    mid = _insert_memory(db, "private content")
+    llm = _ScriptedChat(raw)
+    task = LlmTask(uuid.uuid4(), IMPORTANCE_TASK_TYPE, mid, {}, 0)
+    with pytest.raises(OllamaTerminalError) as exc:
+        create_importance_handler()(task, _ctx(db, llm, rate_limit))
+    assert str(exc.value) == f"schema_mismatch: {issue} stage=core"
+    assert llm.calls == 1
+    assert db.execute("SELECT importance_final FROM memories WHERE id=%s", (mid,)).fetchone() == (None,)
+
+
+@pytest.mark.parametrize("provider", ["ollama", "openai"])
+def test_direct_clients_reject_ambiguous_answers(provider, monkeypatch):
+    import json
+
+    from styx import importance_contract as contract
+    from styx.llm import OpenAIChatClient
+
+    if provider == "ollama":
+        client = OllamaChatClient(base_url="http://test", model="m")
+    else:
+        client = OpenAIChatClient(
+            base_url="http://test", model="m", api_key=None,
+            json_format="json_schema", timeout_s=10, max_attempts=2,
+        )
+    good = '{"skip":true,"skip_reason":"brief"}'
+    for reply in (good, good + "\n{}", '{"skip":false,"skip":true,"skip_reason":"private"}'):
+        message = {"message": {"content": reply}}
+        envelope = message if provider == "ollama" else {"choices": [message]}
+        monkeypatch.setattr(client, "_request", lambda *_, data=envelope: json.dumps(data).encode())
+        if reply == good:
+            assert client.chat_json([{"role": "user", "content": "test"}], json_schema=contract.SCHEMA) == json.loads(reply)
+        else:
+            with pytest.raises(contract.InvalidReply):
+                client.chat_json([{"role": "user", "content": "test"}], json_schema=contract.SCHEMA)
+
+
+@pytest.mark.parametrize("reason", [" ", "\x00private", "\ud800private"])
+def test_reject_unusable_skip_reasons_before_persistence(reason):
+    with pytest.raises(ValueError, match="skip_reason") as exc:
+        _validate_importance_response({"skip": True, "skip_reason": reason})
+    assert "private" not in str(exc.value)

@@ -26,6 +26,7 @@ import time
 
 import psycopg
 
+from styx import importance_contract
 from styx import __version__ as STYX_VERSION
 from styx.config import StyxConfig, load as load_config
 from styx.embedding import make_embedding_client
@@ -102,7 +103,9 @@ def build_worker(config: StyxConfig, *, broker: HostModelBroker | None = None,
         )
 
     # Wave 7a — importance handler.
-    worker.register_handler(IMPORTANCE_TASK_TYPE, create_importance_handler())
+    score = create_importance_handler()
+    worker.register_handler(IMPORTANCE_TASK_TYPE, score)
+    worker.register_handler(importance_contract.RETRY, score)
 
     # Wave 7c — usage classification handler.
     worker.register_handler(

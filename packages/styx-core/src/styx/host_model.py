@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from styx import importance_contract as importance
 from styx import sleep
 from styx.llm import OllamaTerminalError, _tolerant_json_extract
 
@@ -117,7 +118,7 @@ class HostModelBroker:
                 return None
             request.claimed = True
             return {
-                "task_type": request.task_type,
+                "task_type": importance.TASK if request.task_type == importance.RETRY else request.task_type,
                 "request_id": request.id, "messages": request.messages,
                 "json_schema": request.schema, "timeout_s": request.deadline - now,
             }
@@ -163,8 +164,16 @@ class HostModelBroker:
                 status, content = request.result
                 if status == "retry":
                     raise HostModelUnavailable("retry")
+                scoring = task_type in (importance.TASK, importance.RETRY)
                 if status == "invalid":
+                    if scoring and content in importance.REJECTIONS:
+                        raise HostOutputRejected(f"schema_mismatch: {content} stage=hermes")
                     raise HostOutputRejected("Host model rejected structured output")
+                if scoring:
+                    try:
+                        return importance.single_value(content or "")
+                    except importance.InvalidReply:
+                        raise HostOutputRejected("schema_mismatch: unparsed_or_multiple stage=broker") from None
                 result = _tolerant_json_extract(content or "")
                 if result is None:
                     raise HostOutputNotJson("Host model did not return JSON")

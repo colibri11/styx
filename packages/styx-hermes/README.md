@@ -1,16 +1,18 @@
 # styx-hermes
 
-Релиз [`v1.0.28`](https://github.com/colibri11/styx/releases/tag/v1.0.28)
-включает `styx-hermes 1.11.0` и `styx-core 1.13.0`.
+Релиз [`v1.0.29`](https://github.com/colibri11/styx/releases/tag/v1.0.29)
+включает `styx-hermes 1.11.1` и `styx-core 1.13.1`.
 Адаптер проверен с Hermes Agent **v1.0.2** и **v1.1.2**.
 
-[Память об объектах мира](https://github.com/colibri11/styx/blob/v1.0.28/docs/WORLD.md) поступает в текущий ход и в
+[Память об объектах мира](https://github.com/colibri11/styx/blob/v1.0.29/docs/WORLD.md) поступает в текущий ход и в
 штатный механизм сжатия Hermes. Команда `styx-hermes-import` проверяет
 исходный профиль локально. Отправка в Styx требует флага `--apply`.
 
-[Выбор модели по типу задачи и ночной исполнитель](https://github.com/colibri11/styx/blob/v1.0.28/docs/SLEEP.md).
+[Выбор модели по типу задачи и ночной исполнитель](https://github.com/colibri11/styx/blob/v1.0.29/docs/SLEEP.md).
 Слоты наследуют `auxiliary.styx_memory`. Команда `styx-hermes-executor`
-обслуживает один профиль без открытого чата.
+обслуживает один профиль без открытого чата. Для оценки важности Hermes
+получает JSON Schema. При включённом сне один запрос за цикл может уйти
+на повторную оценку через тот же слот `styx_importance`.
 
 При включённом сне агент видит потребность в отдыхе. Инструмент `styx_request_sleep` требует текущего адресуемого сеанса, действующего обработчика сообщений и разрешения Hermes `plugins.entries.styx.allow_gateway_injection: true` для продолжения в том же профиле.
 

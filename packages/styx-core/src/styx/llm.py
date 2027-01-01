@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
+from styx import importance_contract
 from styx.observability.logging import log_event
 from styx.openai_compat import api_base_url, bearer_headers
 
@@ -275,8 +276,8 @@ class OllamaChatClient:
                 )
                 raise
             try:
-                parsed = self._parse(raw)
-            except OllamaTerminalError:
+                parsed = self._parse(raw, scoring=json_schema == importance_contract.SCHEMA)
+            except (OllamaTerminalError, importance_contract.InvalidReply):
                 log_event(
                     log,
                     self._event,
@@ -339,7 +340,7 @@ class OllamaChatClient:
                 f"Ollama timeout after {timeout}s"
             ) from e
 
-    def _parse(self, raw: bytes) -> dict[str, Any]:
+    def _parse(self, raw: bytes, *, scoring: bool = False) -> dict[str, Any]:
         try:
             envelope = json.loads(raw)
         except json.JSONDecodeError as e:
@@ -356,6 +357,9 @@ class OllamaChatClient:
             raise OllamaTerminalError(
                 f"Ollama: пустой message.content: {envelope!r}"
             )
+        if scoring:
+            answer = re.sub(r"^\s*<think>.*?</think>", "", content, flags=re.DOTALL)
+            return importance_contract.single_value(answer)
         parsed = _tolerant_json_extract(content)
         if parsed is None:
             raise OllamaTerminalError(
@@ -407,7 +411,7 @@ class OpenAIChatClient(OllamaChatClient):
             raise OllamaTerminalError(f"OpenAI-compatible generation HTTP {response.status_code}")
         return response.content
 
-    def _parse(self, raw: bytes) -> Any:
+    def _parse(self, raw: bytes, *, scoring: bool = False) -> Any:
         try:
             choice = json.loads(raw)["choices"][0]
             if choice.get("finish_reason") in {"length", "content_filter", "tool_calls"}:
@@ -415,6 +419,8 @@ class OpenAIChatClient(OllamaChatClient):
             content = choice["message"]["content"]
         except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             raise OllamaTerminalError("Invalid OpenAI-compatible completion envelope") from None
+        if scoring and isinstance(content, str):
+            return importance_contract.single_value(content)
         parsed = _tolerant_json_extract(content) if isinstance(content, str) else None
         if parsed is None:
             raise OllamaTerminalError("OpenAI-compatible completion did not contain JSON")

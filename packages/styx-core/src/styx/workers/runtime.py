@@ -38,7 +38,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from styx import sleep
+from styx import importance_contract, sleep
 from styx.config import StyxConfig
 from styx.embedding import EmbeddingClient, make_embedding_client
 from styx.embedding_activity import InferenceActivity
@@ -338,6 +338,11 @@ class LlmWorker:
                 out = handler(task, ctx)
         except HostModelUnavailable as exc:
             self._conn.rollback()
+            if task.task_type == importance_contract.RETRY:
+                # The executor may already have spent the only allowed call.
+                self._mark_failed(self._conn, task.id, RuntimeError("importance_retry_unavailable"))
+                self._metrics.failed += 1
+                return True
             self._metrics.returned_pending += 1
             log.info("queue return task=%s type=%s reason=%s contact_age_s=%s count=%d",
                      task.id, task.task_type, exc,
@@ -381,6 +386,7 @@ class LlmWorker:
         assert self._conn is not None
         threshold_s = max(1, int(self._stale_threshold))
         with self._conn.cursor() as cur:
+            # A claimed sleep retry also has a hard one-attempt budget.
             # A hard-killed act reducer has no committed ledger attempt.  Make
             # the claimed queue attempt durable and failed so only its bounded
             # causal sweeper may reconcile/requeue it; returning it directly
@@ -390,11 +396,11 @@ class LlmWorker:
                 "error='stale_worker_claim', completed_at=now(), "
                 "retry_count=retry_count+1 "
                 "WHERE status='running' "
-                "AND task_type='act_residue_reduction' "
+                "AND task_type IN ('act_residue_reduction','importance_sleep_retry') "
                 "AND started_at < now() - make_interval(secs => %s)",
                 (threshold_s,),
             )
-            reducer_n = cur.rowcount or 0
+            bounded_n = cur.rowcount or 0
             cur.execute(
                 "UPDATE llm_tasks "
                 "   SET status='pending', started_at=NULL, "
@@ -403,7 +409,7 @@ class LlmWorker:
                 "   AND started_at < now() - make_interval(secs => %s)",
                 (threshold_s,),
             )
-            n = reducer_n + (cur.rowcount or 0)
+            n = bounded_n + (cur.rowcount or 0)
         self._conn.commit()
         if n > 0:
             self._metrics.stale_reaped += n
@@ -480,14 +486,14 @@ class LlmWorker:
                 "error='worker_restart', completed_at=now(), "
                 "retry_count=retry_count+1 "
                 "WHERE status='running' "
-                "AND task_type='act_residue_reduction'"
+                "AND task_type IN ('act_residue_reduction','importance_sleep_retry')"
             )
-            reducer_n = cur.rowcount or 0
+            bounded_n = cur.rowcount or 0
             cur.execute(
                 "UPDATE llm_tasks SET status='pending', started_at=NULL "
                 " WHERE status='running'"
             )
-            n = reducer_n + (cur.rowcount or 0)
+            n = bounded_n + (cur.rowcount or 0)
         self._conn.commit()
         return n
 
@@ -498,6 +504,7 @@ class LlmWorker:
                 cur.execute(
                     "UPDATE llm_tasks SET status='running', started_at=now() "
                     "WHERE id=(SELECT id FROM llm_tasks WHERE status='pending' "
+                    "AND task_type<>'importance_sleep_retry' "
                     "ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) "
                     "RETURNING id,task_type,memory_id,payload,retry_count,result"
                 )
@@ -526,6 +533,7 @@ class LlmWorker:
                     "      WHERE q.status='pending' AND (q.task_type='document_chunk_embed' "
                     "        OR owner.agent_id = ANY(%s::text[]) "
                     "        OR (NOT %s AND NOT COALESCE(owner.agent_id = ANY(%s::text[]), false))) "
+                    "      AND (%s OR q.task_type<>'importance_sleep_retry') "
                     "      AND (NOT %s OR CASE "
                     "        WHEN q.task_type=ANY(%s::text[]) THEN owner.agent_id=ANY(%s::text[]) "
                     "        WHEN q.task_type=ANY(%s::text[]) THEN owner.agent_id=ANY(%s::text[]) "
@@ -534,12 +542,13 @@ class LlmWorker:
                     "        WHEN 'act_residue_reduction' THEN 0 "
                     "        WHEN 'dialogue_batch_consolidation' THEN 2 "
                     "        WHEN 'reinterpret_merge' THEN 3 WHEN 'memory_daily_consolidation' THEN 4 "
-                    "        WHEN 'usage_classification' THEN 5 ELSE 1 END ELSE 0 END, "
+                    "        WHEN 'usage_classification' THEN 5 WHEN 'importance_sleep_retry' THEN 6 "
+                    "        ELSE 1 END ELSE 0 END, "
                     "        q.created_at FOR UPDATE OF q SKIP LOCKED LIMIT 1) chosen "
                     "WHERE task.id=chosen.id "
                     "RETURNING task.id,task.task_type,task.memory_id,task.payload,task.retry_count,task.result,chosen.agent_id",
                     (broker.available_agents() if broker else [], self._host_model_only,
-                     list(broker.tokens) if broker else [], bool(self._schedule),
+                     list(broker.tokens) if broker else [], bool(self._schedule), bool(self._schedule),
                      list(sleep.REST), rest, list(sleep.NIGHT), night, bool(self._schedule)),
                 )
             row = cur.fetchone()

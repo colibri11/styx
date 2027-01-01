@@ -11,6 +11,7 @@ import time
 
 import requests
 from jsonschema import ValidationError
+from styx import importance_contract as importance
 
 from styx_hermes import _agent_session
 from styx_hermes._profile import profile_key, profile_value
@@ -22,7 +23,7 @@ _executors: dict[tuple[str, str, str], threading.Thread] = {}
 
 # Only local, explicitly registered keys can be passed to the host.
 TASKS = {
-    "importance_scoring_from_content": ("styx_importance", "Importance scoring"),
+    importance.TASK: ("styx_importance", "Importance scoring"),
     "usage_classification": ("styx_usage", "Memory usage classification"),
     "dialogue_batch_consolidation": ("styx_dialogue", "Dialogue summaries"),
     "memory_daily_consolidation": ("styx_consolidation", "Daily memory consolidation"),
@@ -127,7 +128,29 @@ def _json_type(value) -> str:
     }.get(type(value), "unknown")
 
 
-def _complete(llm, instructions: str, user_input: str, schema, timeout_s: float, task=None) -> str | None:
+class _ImportanceRejected(ValueError):
+    """A fixed code only. Never serialize a ValidationError or the offending value."""
+
+
+def _check_importance_reply(result) -> None:
+    parsed = result.parsed
+    text = getattr(result, "text", None)
+    if text:
+        try:
+            original = importance.single_value(text)
+        except importance.InvalidReply:
+            raise _ImportanceRejected("unparsed_or_multiple") from None
+        if (importance.skip_issue(original) != importance.skip_issue(parsed)
+                or (isinstance(original, dict) and isinstance(parsed, dict)
+                    and isinstance(original.get("skip"), bool)
+                    and original["skip"] is not parsed.get("skip"))):
+            raise _ImportanceRejected("skip_changed")
+    if issue := importance.skip_issue(parsed):
+        raise _ImportanceRejected(issue)
+
+
+def _complete(llm, instructions: str, user_input: str, schema, timeout_s: float, task=None,
+              *, scoring=False) -> str | None:
     deadline = time.monotonic() + timeout_s - 1  # reserve the completion POST
     reduction = _is_reduction_schema(schema)
     for attempt in range(2):
@@ -146,6 +169,11 @@ def _complete(llm, instructions: str, user_input: str, schema, timeout_s: float,
         except ValueError as exc:
             # Hermes wraps schema failures. Other ValueErrors can be request errors.
             error = exc.__cause__
+            if scoring and isinstance(error, ValidationError):
+                while error.parent is not None:
+                    error = error.parent
+                issue = importance.skip_issue(error.instance) if not error.path else None
+                raise _ImportanceRejected(issue or "invalid_fields") from None
             if not reduction or not isinstance(error, ValidationError):
                 raise
             # jsonschema may select a nested oneOf error as the best match.
@@ -160,6 +188,8 @@ def _complete(llm, instructions: str, user_input: str, schema, timeout_s: float,
                 root_type = "object"
             category = "schema"
         else:
+            if scoring:
+                _check_importance_reply(result)
             root = result.parsed
             if not reduction or isinstance(root, dict):
                 return json.dumps(root, ensure_ascii=False) if root is not None else result.text
@@ -182,11 +212,16 @@ def _execute(client: requests.Session, base_url: str, agent_id: str, llm, reques
     payload = {"agent_id": agent_id, "request_id": request["request_id"], "status": "retry"}
     try:
         slot = TASKS.get(request.get("task_type"), ("styx_memory", ""))[0] if routed else None
-        text = _complete(llm, instructions, user_input, request["json_schema"], request["timeout_s"], slot)
+        text = _complete(
+            llm, instructions, user_input, request["json_schema"], request["timeout_s"], slot,
+            scoring=request.get("task_type") == importance.TASK,
+        )
         if isinstance(text, str) and len(text) <= 131072:
             payload.update(status="ok", text=text)
         else:
             payload.update(status="invalid")
+    except _ImportanceRejected as exc:
+        payload.update(status="invalid", text=str(exc))
     except ValueError:
         payload.update(status="invalid")
     except Exception:
