@@ -438,7 +438,7 @@ def test_will_is_measurable_offline_and_frozen_until_next_act(stack, monkeypatch
     assert before == counts()
     hypothesis = current["continuation"]
     assert hypothesis["status"] == "directed"
-    assert current["computation_version"] == "causal_continuation_v2"
+    assert current["computation_version"] == "causal_continuation_v3"
     assert "embedding" not in current
     assert client.get("/cognition/will", params={"agent_id": "other"}).status_code == 404
 

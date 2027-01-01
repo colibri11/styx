@@ -240,6 +240,8 @@ export type WillContinuation = {
     speed: number;
     confidence?: number;
     magnitude?: number;
+    inertia?: number;
+    transferred?: boolean;
     omitted: number;
     coordinates: Array<{ root: number; direction?: number; now: number; velocity: number; next: number; then: number }>;
   }>;

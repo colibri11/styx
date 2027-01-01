@@ -43,7 +43,10 @@ MAX_EVIDENCE_REFS = 8
 MAX_RESIDUE_CONTENT = 2400
 MAX_SNAPSHOT_CARRIER = 6000
 MAX_SNAPSHOT_TRACES = 8
-TRACE_USES = ("confirmed", "revised", "rejected", "restored_reason", "conflict")
+TRACE_USES = (
+    "confirmed", "revised", "rejected", "restored_reason", "conflict",
+    "maintained", "derived", "retold", "exception",
+)
 MAX_SNAPSHOT_PRESENTED = 4
 MAX_PARENT_CHAIN_DEPTH = 128
 EMBEDDING_DIMENSION = 768
@@ -575,6 +578,7 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
     raw_keys = set(raw)
     raw_keys.discard("world_context")
     raw_keys.discard("possible_continuation")
+    raw_keys.discard("experience_context")
     current_top = (
         _PROMPT_TOP_KEYS | {"details_omitted"}
         if details_omitted else _PROMPT_TOP_KEYS
@@ -879,6 +883,18 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
             "content": redact_journal_text(item["content"], limit=600),
             "score": round(float(score), 6),
         })
+
+    if "experience_context" in raw:
+        from styx.engine.inertia import Experience
+
+        if (details_omitted or prompt_shape != "observations" or technical_shape != "full"
+                or not technical["formed"] or projection_status != "ready" or not projection_available):
+            raise ActReductionConflict("invalid experience envelope")
+        try:
+            Experience.model_validate(raw["experience_context"]).check_visible(root_count)
+        except ValueError:
+            raise ActReductionConflict("invalid experience coordinates") from None
+        # Derived state, including resistance, can never attest to its own success.
 
     if "possible_continuation" in raw:
         from styx.engine.will import Continuation

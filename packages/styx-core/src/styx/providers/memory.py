@@ -3784,6 +3784,8 @@ class StyxMemoryCore:
                     need = sleep_need.project(
                         self._conn, self._agent_id, rest, self._config.sleep,
                         sleep.utcnow(), causes, target_session,
+                        reviews=(will["diagnostics"].get("experience", {}).get("review_count", 0)
+                                 if will["formed"] else 0),
                     )
                     vector = sleep_need.modulate(vector, need)
                     rest["previous_pressure"] = need["intensity"]
@@ -3848,6 +3850,7 @@ class StyxMemoryCore:
                 public_will["diagnostics"] = {
                     **will.get("diagnostics", {}),
                     "carrier_in_prompt": bool(delivered["carrier_text"]),
+                    "experience_in_prompt": "experience_context" in shown,
                     "continuation_in_prompt": "possible_continuation" in shown,
                     "continuation_prompt_reason": (
                         None if "possible_continuation" in shown

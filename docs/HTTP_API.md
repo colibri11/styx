@@ -637,7 +637,7 @@ OpenClaw v2026.8.2
     "source_count": 27,
     "source_hash": "<sha256>",
     "supports": [],
-    "computation_version": "causal_continuation_v2",
+    "computation_version": "causal_continuation_v3",
     "projection_status": "ready",
     "projection_available": true,
     "covered_line_version": 18,
@@ -699,7 +699,11 @@ OpenClaw v2026.8.2
 
 Поле `will_projection.continuation` описывает возможное продолжение линии. В старых снимках оно может отсутствовать или быть `null`. При доставке в контекст гипотеза доступна как `possible_continuation`, а `diagnostics.continuation_in_prompt` равно `true`. Гипотеза исключается из входных свидетельств последующей редукции.
 
-Поле `continuation` версии `causal_continuation_v2` включает `branches[].confidence`, `branches[].magnitude` и `branches[].coordinates[].direction`. [Метод расчёта](WILL.md) использует все координаты, включая не показанные из-за ограничения размера. Снимки v1 сохраняют прежний формат.
+Поле `continuation` версии `causal_continuation_v3` включает `branches[].confidence`, `branches[].magnitude` и `branches[].coordinates[].direction`. [Метод расчёта](WILL.md) использует все координаты, включая не показанные из-за ограничения размера. Ветвь может содержать `inertia` от 0 до 1 и признак частичного переноса `transferred`. Пара появляется только при подходящем проверенном опыте и явном противоречии. Снимки v1 и v2 сохраняют прежний формат.
+
+В `will_projection.diagnostics.experience` доступны счётчики всего сохранённого опыта агента в пределах проекции. `external_events` учитывает различные внешние свидетельства, `choices` и `retellings` — акты собственного выбора и пересказа, `trials` — решения с проверенным исходом, `review_count` — число корней с открытым вопросом. Счётчики не определяют частоту конкретного типа происшествий без дополнительной информации о предмете.
+
+В `roots` передаются до 32 отметок. `root` и до восьми позиций `grounds` нумеруются с 1 в том же массиве `semantic_roots`. `active_grounds` указывает число действующих оснований среди показанных, `omitted` — число пропущенных отметок. Поле `state` принимает значения `current`, `withdrawn`, `unsupported`, `review`, `resolved`, `exception` и `mixed`. Последнее обозначает сводку с несколькими статусами. Доставка в `experience_context` зависит от готовности проекции и свободного места. Её показывает `diagnostics.experience_in_prompt`. Редуктор проверяет формат и исключает сводку из входных свидетельств.
 
 В `diagnostics` доступны отдельные счётчики отказов. Их сумма соответствует `reduction_failure_count` в согласованном состоянии журнала.
 
@@ -858,7 +862,9 @@ subjective line такой payload не может. Canonical asynchronous reduc
 
 Редуктор может дополнить свидетельство текущего акта ссылкой
 `{"source":"trace","memory_id":"<uuid>","use":"revised"}`. Допустимы
-`confirmed`, `revised`, `rejected`, `restored_reason`, `conflict`.
+`confirmed`, `revised`, `rejected`, `restored_reason`, `conflict`, `maintained`
+(осознанное сохранение позиции), `derived` (вывод из основания),
+`retold` (пересказ), `exception` (разовое исключение).
 Проверяется непустой след из замороженного текста запроса этого акта.
 Одного попадания в публичный список реконструкции недостаточно.
 Ссылка фиксирует вывод редуктора. Для проверки влияния нужен отдельный опыт.
@@ -868,6 +874,11 @@ ordinal и kind `call|result|error`. Встроенные Hermes/OpenClaw adapte
 передают bounded finalized projection до того же общего bound 64. Result/error,
 уже предъявленный модели внутри этого act, остаётся same-act evidence и **не**
 создаёт consequence следующего act.
+Для повторных сообщений об одном событии хост может передать в `metadata`
+результата или ошибки стабильные непустые строки `source_id` и `event_key`.
+В проекции опыта одинаковая пара считается один раз в пределах агента.
+При отсутствии пары используются акт и ordinal. Для наблюдений используется
+`observation_id`. Разметка `retold` отделяет пересказ от нового события.
 Content ограничен 8000 символами. Metadata принимает
 JSON с максимум 16 keys/items на уровень, глубиной до 6, key до 64 и string
 до 1000 символов; storage повторно bounds/redacts распространённые credential

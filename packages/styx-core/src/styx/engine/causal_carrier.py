@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from graphlib import CycleError
 from typing import Any, Iterable, Literal, Mapping, Sequence, TypedDict
 
-from styx.engine import will
+from styx.engine import inertia, will
 from styx.engine.causal_graph import active_predecessors, causal_edge_hash
 
 ProjectionStatus = Literal["empty", "provisional", "ready", "degraded"]
@@ -879,6 +879,7 @@ def build_causal_carrier(
     *,
     edges: Iterable[Mapping[str, Any]] = (),
     superseded_hashes: Mapping[str, str] | None = None,
+    history: list[inertia.Fact] | None = None,
     max_supports: int = DEFAULT_MAX_SUPPORTS,
     max_carrier_chars: int = DEFAULT_MAX_CARRIER_CHARS,
     max_excerpt_chars: int = DEFAULT_MAX_EXCERPT_CHARS,
@@ -1153,8 +1154,15 @@ def build_causal_carrier(
     )
     fidelity = _text_fidelity(root_supports, excerpt_limit)
     continuation = will.unavailable(withheld=bool(traces))
+    dynamics = inertia.Dynamics()
     if status == "ready" and projection_available and fidelity["root_text_status"] != "collision":
-        continuation = will.extrapolate(frontier)
+        # A superseded row contributes only through a validated replacement edge.
+        retained = [
+            fact for fact in history or ()
+            if not fact.successor or (fact.key, fact.successor) in reductions
+        ]
+        dynamics = inertia.analyse(retained, [r.trace_id for r in frontier])
+        continuation = will.extrapolate(frontier, dynamics=dynamics)
     return {
         "continuation": continuation,
         "projection_status": status,
@@ -1213,6 +1221,7 @@ def build_causal_carrier(
             "selected_support_count": len(supports),
             "rendered_root_count": rendered_count,
             **fidelity,
+            **({"experience": dynamics.experience.model_dump()} if dynamics.experience else {}),
             "active_edge_count": len(edge_list),
             "validated_active_edge_count": validated_edge_count,
             "edge_integrity_error_count": edge_integrity_error_count,

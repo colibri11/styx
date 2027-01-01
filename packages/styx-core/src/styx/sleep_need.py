@@ -47,7 +47,7 @@ def recover(conn, agent, state, now, fraction):
     state["recovery"] = round(fraction, 3)
 
 
-def project(conn, agent, state, schedule, now, causes, session):
+def project(conn, agent, state, schedule, now, causes, session, *, reviews: int = 0):
     """All weights are internal heuristics. Do not expose queue details or private routing."""
     load = state.get("load", {})
     work = float(load.get("work", 0))
@@ -57,7 +57,9 @@ def project(conn, agent, state, schedule, now, causes, session):
     structured, _ = _structured_causes(causes, now=now)
     active = [c for c in structured if c["cause_active"]]
     tension = sum(c["posture_weight"] for c in active)
-    unresolved = any(
+    # Only unresolved decisions add pressure. A read never increments debt.
+    tension += math.log1p(reviews)
+    unresolved = reviews > 0 or any(
         c.get("cause_class") in ("conflicting_signals", "task_uncertainty", "interpersonal_tension")
         for c in active
     )

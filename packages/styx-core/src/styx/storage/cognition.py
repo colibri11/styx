@@ -293,6 +293,7 @@ def ensure_will_projection(
     reductions make an otherwise usable carrier visibly stale.
     """
     from styx.engine.causal_carrier import ALGORITHM_VERSION, build_causal_carrier
+    from styx.storage import experience
     from styx.storage.will_recovery import failure_counts
 
     with conn.cursor(row_factory=dict_row) as cur:
@@ -322,6 +323,7 @@ def ensure_will_projection(
         failure_count = int(reduction_state["failure_count"] or 0)
         counts = failure_counts(conn, agent_id, failure_count)
         blocked = counts["required_failure_count"] or counts["unresolved_failure_count"]
+        world_version = experience.world_version(cur, agent_id)
         if not state["dirty"]:
             cur.execute(
                 "SELECT formed,source_count,source_hash,supports,"
@@ -335,7 +337,8 @@ def ensure_will_projection(
             # Upgrade the derived cache once. Frozen snapshots keep their original payload.
             if (
                 cached is not None and cached["computation_version"] == WILL_COMPUTATION_VERSION
-                and "continuation" in (cached["carrier_payload"] or {})
+                and (cached["carrier_payload"] or {}).get("world_version") == world_version
+                and "continuation" in cached["carrier_payload"]
                 and "causal_frontier" in cached["carrier_payload"]
                 and (cached["carrier_payload"].get("diagnostics") or {}).get("algorithm_version")
                 == ALGORITHM_VERSION
@@ -439,6 +442,7 @@ def ensure_will_projection(
             carrier_rows,
             edges=graph_edges,
             superseded_hashes=superseded,
+            history=experience.history(cur, agent_id),
             max_supports=max(1, support_limit),
         )
 
@@ -479,6 +483,7 @@ def ensure_will_projection(
             tips = set(carrier["causal_frontier"])
             frontier = [node for node in frontier if node in tips]
         carrier_payload = {
+            "world_version": world_version,
             "causal_frontier": frontier,
             "base_projection_status": base_status,
             "continuation": carrier["continuation"],
@@ -1372,6 +1377,21 @@ def build_system_prompt_addition(
     def with_continuation(value: dict[str, Any], rendered: str) -> str:
         # Add hypotheses only in spare space. Never displace evidence, posture
         # or a world object, and never separate coordinates from their basis.
+        experience = (will.get("diagnostics") or {}).get("experience")
+        if experience and projection["formed"] and carrier_available:
+            from styx.engine.inertia import Experience
+
+            try:
+                checked_experience = Experience.model_validate(experience)
+                checked_experience.check_visible(root_count)
+            except ValueError:
+                return rendered
+            enriched_value = {**value, "experience_context": checked_experience.model_dump()}
+            enriched_text = _render(enriched_value)
+            if len(enriched_text) <= max_chars:
+                value, rendered = enriched_value, enriched_text
+            elif experience["roots"] or experience["review_count"]:
+                return rendered
         proposal = will.get("continuation")
         if not (
             projection["formed"] and carrier_available
