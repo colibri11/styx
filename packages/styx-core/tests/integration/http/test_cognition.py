@@ -130,7 +130,14 @@ def test_new_preturn_uses_retained_graph_after_operation(stack, operation):
             assert upgraded["carrier_text"] == projection["carrier_text"]
             assert upgraded["causal_frontier"] == [str(c)]
         assert read("before") == old
-    assert trajectory != old["will_projection"]["continuation"]
+        # The three distinct meanings still occupy the same relative
+        # positions. Last confidence caps both lengths at the same value,
+        # but the second coordinate now refers to the replacement.
+        assert trajectory == old["will_projection"]["continuation"]
+        assert projection["root_coverage_hash"] != old["will_projection"]["root_coverage_hash"]
+        assert 2 in {c["root"] for c in trajectory["branches"][0]["coordinates"]}
+    else:
+        assert trajectory != old["will_projection"]["continuation"]
     assert all(
         coord["root"] <= fresh["will_projection"]["root_count"]
         for branch in trajectory["branches"] for coord in branch["coordinates"]

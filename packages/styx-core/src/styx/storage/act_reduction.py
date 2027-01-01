@@ -1126,6 +1126,17 @@ def _insert_task(
         "attempt_no": attempt_no,
     }
     with conn.cursor() as cur:
+        if attempt_no > 1:
+            # A recovery advances the outcome version even if the previous
+            # task never started. A later automatic retry must skip every
+            # already-issued queue coordinate, including unstarted attempts.
+            cur.execute(
+                "SELECT max((payload->>'attempt_no')::int) FROM llm_tasks "
+                "WHERE task_type='act_residue_reduction' AND payload->>'agent_id'=%s "
+                "AND payload->>'act_id'=%s AND payload->>'reducer_version'=%s",
+                (agent_id, str(act_id), reducer_version),
+            )
+            payload["attempt_no"] = max(attempt_no, (cur.fetchone()[0] or 0) + 1)
         cur.execute(
             "INSERT INTO llm_tasks(task_type,payload,status,task_version) "
             "VALUES (%s,%s,'pending',1) RETURNING id",
@@ -2058,6 +2069,7 @@ def _declared_parent_frontier(
     agent_id: str,
     act_id: uuid.UUID,
     reducer_version: str,
+    preview: bool = False,
 ) -> tuple[uuid.UUID, ...] | None:
     """Resolve an immutable declared parent to its terminal causal output.
 
@@ -2071,7 +2083,7 @@ def _declared_parent_frontier(
             "SELECT declared_parent_key,parent_act_id,input_snapshot_token,"
             "metadata->>'platform' AS platform,metadata#>>'{extra,projection_scope}' AS scope,"
             "metadata#>>'{continuity_resolution,parent_source}' AS parent_source FROM cognitive_acts "
-            "WHERE agent_id=%s AND id=%s FOR UPDATE",
+            "WHERE agent_id=%s AND id=%s" + ("" if preview else " FOR UPDATE"),
             (agent_id, act_id),
         )
         act = cur.fetchone()
@@ -2081,7 +2093,7 @@ def _declared_parent_frontier(
         if declared_parent_key is None:
             return _implicit_frontier(cur, agent_id, act_id, act)
         parent_act_id = act["parent_act_id"]
-        if parent_act_id is None:
+        if parent_act_id is None or preview:
             cur.execute(
                 "SELECT id FROM cognitive_acts WHERE agent_id=%s AND host_key=%s",
                 (agent_id, declared_parent_key),
@@ -2092,12 +2104,15 @@ def _declared_parent_frontier(
                     parent_act_id=None,
                     reduction_status="parent_unresolved",
                 )
+            if parent_act_id is not None and parent_act_id != parent["id"]:
+                raise ActReductionConflict("parent coordinates disagree")
             parent_act_id = parent["id"]
-            cur.execute(
-                "UPDATE cognitive_acts SET parent_act_id=%s "
-                "WHERE agent_id=%s AND id=%s AND parent_act_id IS NULL",
-                (parent_act_id, agent_id, act_id),
-            )
+            if not preview:
+                cur.execute(
+                    "UPDATE cognitive_acts SET parent_act_id=%s "
+                    "WHERE agent_id=%s AND id=%s AND parent_act_id IS NULL",
+                    (parent_act_id, agent_id, act_id),
+                )
 
         cur.execute(
             "SELECT status,residue_count,predecessor_frontier "

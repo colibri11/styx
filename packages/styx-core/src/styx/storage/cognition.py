@@ -252,6 +252,33 @@ def _representative_indices(total: int, limit: int) -> list[int]:
     return sorted({round(index * (total - 1) / (limit - 1)) for index in range(limit)})
 
 
+def _will_diagnostics(payload, counts, pending_count):
+    diagnostics = {**payload["diagnostics"], **counts}
+    reasons = []
+    if pending_count:
+        reasons.append("pending_reduction")
+    if counts["required_failure_count"]:
+        reasons.append("required_parent_failure")
+    if counts["unresolved_failure_count"]:
+        reasons.append("unresolved_failure")
+    if diagnostics.get("indistinguishable_excerpt_groups"):
+        reasons.append("excerpt_collision")
+    if diagnostics.get("edge_integrity_error_count"):
+        reasons.append("edge_integrity")
+    if diagnostics.get("root_text_status") == "withheld":
+        reasons.append("carrier_unavailable")
+    status = payload["continuation"]["status"]
+    if status == "withheld" and not any(
+        reason in reasons for reason in ("excerpt_collision", "edge_integrity", "carrier_unavailable")
+    ):
+        base = payload.get("base_projection_status", payload.get("projection_status"))
+        reasons.append("branch_limit" if base == "ready" else "incomplete_graph")
+    if status == "insufficient":
+        reasons.append("insufficient_evidence")
+    diagnostics["continuation_withheld_reasons"] = reasons
+    return diagnostics
+
+
 def ensure_will_projection(
     conn: psycopg.Connection,
     agent_id: str,
@@ -266,6 +293,7 @@ def ensure_will_projection(
     reductions make an otherwise usable carrier visibly stale.
     """
     from styx.engine.causal_carrier import ALGORITHM_VERSION, build_causal_carrier
+    from styx.storage.will_recovery import failure_counts
 
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -292,6 +320,8 @@ def ensure_will_projection(
         reduction_state = cur.fetchone() or {"pending_count": 0, "failure_count": 0}
         pending_count = int(reduction_state["pending_count"] or 0)
         failure_count = int(reduction_state["failure_count"] or 0)
+        counts = failure_counts(conn, agent_id, failure_count)
+        blocked = counts["required_failure_count"] or counts["unresolved_failure_count"]
         if not state["dirty"]:
             cur.execute(
                 "SELECT formed,source_count,source_hash,supports,"
@@ -316,7 +346,7 @@ def ensure_will_projection(
                     or cached["projection_status"]
                 )
                 effective_status = (
-                    "degraded" if failure_count
+                    "degraded" if blocked
                     else "stale" if pending_count and cached["projection_available"]
                     else base_status
                 )
@@ -354,7 +384,7 @@ def ensure_will_projection(
                     else volition.unavailable(withheld=True),
                     "technical_strength": float(payload.get("technical_strength", 0.0)),
                     "coherence": payload.get("coherence"),
-                    "diagnostics": payload.get("diagnostics", {}),
+                    "diagnostics": _will_diagnostics(payload, counts, pending_count),
                     "causal_root_hash": str(state["causal_root_hash"]),
                     "causal_root_version": int(state["causal_root_version"]),
                     "causal_frontier": payload["causal_frontier"],
@@ -427,7 +457,7 @@ def ensure_will_projection(
         source_hash = carrier["coverage_hash"]
         base_status = carrier["projection_status"]
         effective_status = (
-            "degraded" if failure_count
+            "degraded" if blocked
             else "stale" if pending_count and carrier["projection_available"]
             else base_status
         )
@@ -526,7 +556,7 @@ def ensure_will_projection(
         "reduction_failure_count": failure_count,
         "technical_strength": carrier["technical_strength"],
         "coherence": carrier["coherence"],
-        "diagnostics": carrier["diagnostics"],
+        "diagnostics": _will_diagnostics(carrier, counts, pending_count),
         "causal_root_hash": str(state["causal_root_hash"]),
         "causal_root_version": int(state["causal_root_version"]),
         "causal_frontier": frontier,

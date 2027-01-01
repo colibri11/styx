@@ -36,6 +36,7 @@ _STYX_DROP_STMTS = [
     "DROP TABLE IF EXISTS cognitive_ready_events CASCADE",
     "DROP TABLE IF EXISTS ready_event_state CASCADE",
     # Act residue / causal carrier (wave 38) before its act/task parents.
+    "DROP TABLE IF EXISTS act_recovery_audit CASCADE",
     "DROP TABLE IF EXISTS cognitive_act_reductions CASCADE",
     "DROP TABLE IF EXISTS memory_tombstones CASCADE",
     "DROP TABLE IF EXISTS causal_operations CASCADE",

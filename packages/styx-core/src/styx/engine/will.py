@@ -12,12 +12,12 @@ from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 if TYPE_CHECKING:
     from styx.engine.causal_carrier import _Trace
 
-VERSION = "causal_continuation_v1"
+VERSION = "causal_continuation_v2"
 MAX_BRANCHES = 3
 MAX_COORDINATES = 4
 Unit = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
@@ -35,6 +35,8 @@ class Coordinate(_Strict):
     velocity: Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False)]
     next: Unit
     then: Unit
+    # Frozen v1 snapshots predate the direction/magnitude decomposition.
+    direction: Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False)] | None = None
 
 
 class Branch(_Strict):
@@ -42,6 +44,8 @@ class Branch(_Strict):
     points: int = Field(ge=2)
     strength: Unit
     speed: Unit
+    confidence: Unit | None = None
+    magnitude: Annotated[float, Field(ge=0, le=math.sqrt(2), allow_inf_nan=False)] | None = None
     coordinates: list[Coordinate] = Field(min_length=1, max_length=MAX_COORDINATES)
     omitted: int = Field(ge=0)
 
@@ -51,6 +55,18 @@ class Continuation(_Strict):
     basis: Literal["semantic_roots_1_based"] = "semantic_roots_1_based"
     branches: list[Branch] = Field(default_factory=list, max_length=MAX_BRANCHES)
     tension_roots: list[Index] = Field(default_factory=list, max_length=MAX_COORDINATES)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        # Preserve the absence of v2 fields on a replay of a v1 HTTP snapshot.
+        for branch in data.get("branches", []):
+            if branch.get("magnitude") is None:
+                branch.pop("confidence", None)
+                branch.pop("magnitude", None)
+                for coord in branch.get("coordinates", []):
+                    coord.pop("direction", None)
+        return data
 
     @model_validator(mode="after")
     def _check(self):
@@ -66,6 +82,18 @@ class Continuation(_Strict):
                 raise ValueError("invalid continuation displacement")
             if len({c.root for c in branch.coordinates}) != len(branch.coordinates):
                 raise ValueError("repeated coordinate")
+            if branch.magnitude is None and branch.confidence is None and all(
+                c.direction is None for c in branch.coordinates
+            ):
+                continue  # v1
+            if branch.magnitude is None or branch.confidence is None or any(
+                c.direction is None or abs(c.velocity - branch.magnitude * c.direction) > 2e-6
+                for c in branch.coordinates
+            ):
+                raise ValueError("invalid continuation vector")
+            size = math.hypot(*(c.direction for c in branch.coordinates))
+            if size > 1.000002 or (not branch.omitted and branch.magnitude and size < 0.999998):
+                raise ValueError("invalid continuation direction")
         return self
 
     def check_visible(self, root_count: int) -> None:
@@ -135,14 +163,22 @@ def _project(points: list[Point], confidence: float, baseline: Point) -> list[Br
     for basis, drift in directions:
         # The log-weight change of the second step is half that of the first.
         # When evidence is weak or contradictory, both steps get shorter.
-        evidence = confidence * (n - 1) / n / len(directions)
+        scale = (n - 1) / n / len(directions)
+        evidence = confidence * scale
         strength = evidence * max(max(baseline.values()), max(abs(v) for v in drift.values()))
-        first, second = (_advance(now, drift, evidence * h) for h in (1, 1.5))
-        velocity = {i: first[i] - now[i] for i in now}
+        # Compute the geometry before applying confidence. Scaling inside
+        # the nonlinear tilt would also rotate the resulting displacement.
+        first, second = (
+            (_advance(now, drift, scale * h) for h in (1, 1.5))
+            if any(drift.values()) else (now, now)
+        )
+        delta = {i: first[i] - now[i] for i in now}
+        length = math.hypot(*delta.values())
+        velocity = {i: confidence * v for i, v in delta.items()}
         speed = 0.5 * math.fsum(abs(v) for v in velocity.values())
         # Display both poles. Norms and normalisation use the entire basis.
-        order = sorted(now, key=lambda i: (-abs(velocity[i]), -now[i], i))
-        poles = [next((i for i in order if velocity[i] * sign > 0), None) for sign in (1, -1)]
+        order = sorted(now, key=lambda i: (-abs(delta[i]), -now[i], i))
+        poles = [next((i for i in order if delta[i] * sign > 0), None) for sign in (1, -1)]
         shown = list(dict.fromkeys([i for i in poles if i is not None] + order))[:MAX_COORDINATES]
         branches.append(
             Branch(
@@ -150,14 +186,17 @@ def _project(points: list[Point], confidence: float, baseline: Point) -> list[Br
                 points=n,
                 strength=round(strength, 6),
                 speed=round(speed, 6),
+                confidence=round(confidence, 6),
+                magnitude=round(length * confidence, 6),
                 omitted=len(now) - len(shown),
                 coordinates=[
                     Coordinate(
                         root=i,
                         now=round(now[i], 6),
                         velocity=round(velocity[i], 6),
-                        next=round(first[i], 6),
-                        then=round(second[i], 6),
+                        direction=round(delta[i] / length, 6) if length else 0.0,
+                        next=round(now[i] + velocity[i], 6),
+                        then=round(now[i] + confidence * (second[i] - now[i]), 6),
                     )
                     for i in shown
                 ],
@@ -168,9 +207,11 @@ def _project(points: list[Point], confidence: float, baseline: Point) -> list[Br
 
 def _salience(trace: _Trace) -> float:
     """Only a validated affective residue can amplify its own contribution."""
+    if not trace.confidence:
+        return 0.0
     if trace.causal_role != "affective_coordinate":
-        return trace.confidence
-    return trace.confidence * (1 + 0.5 * trace.affect_intensity)
+        return 1.0
+    return 1 + 0.5 * trace.affect_intensity
 
 
 def extrapolate(roots: list[_Trace]) -> dict:
@@ -216,9 +257,9 @@ def extrapolate(roots: list[_Trace]) -> dict:
     distributions = {key: _normalise(values) for key, values in masses.items()}
     reliability = {key: math.fsum(values) / len(values) for key, values in evidence.items()}
     origin = defaultdict(float)
-    for key, values in distributions.items():
+    for values in distributions.values():
         for index, value in values.items():
-            origin[index] += value * reliability[key]
+            origin[index] += value
     baseline = _normalise(origin)
 
     branches = []
@@ -236,7 +277,7 @@ def extrapolate(roots: list[_Trace]) -> dict:
             confidence = reliability[key]
             confidences.append(confidence)
             for i, value in distributions[key].items():
-                layers[depth[key] - 1][i] += value * confidence
+                layers[depth[key] - 1][i] += value
         if not all(layers):
             continue
         points = [_normalise(layer) for layer in layers]

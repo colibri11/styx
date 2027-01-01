@@ -560,7 +560,7 @@ def test_adaptive_render_keeps_every_root_for_substantially_large_line() -> None
 
 
 @pytest.mark.parametrize("count", [2, 150])
-def test_diagnostics_distinguish_coverage_from_lost_decision(count):
+def test_distinguish_clipped_decisions_within_original_budget(count):
     # Exercise both the individual excerpt limit and the total carrier budget.
     prefix = "При выборе варианта решение " * (30 if count == 2 else 1)
     rows = [
@@ -570,11 +570,12 @@ def test_diagnostics_distinguish_coverage_from_lost_decision(count):
     ]
     result = build_causal_carrier(rows)
     assert result["covered_node_count"] == count
-    assert result["diagnostics"]["root_text_status"] == "collision"
+    assert result["diagnostics"]["root_text_status"] == "shortened"
     assert result["diagnostics"]["shortened_root_count"] == count
-    assert result["diagnostics"]["indistinguishable_excerpt_groups"] == 1
-    assert "принято" not in result["carrier_text"]
-    assert "отменено" not in result["carrier_text"]
+    assert result["diagnostics"]["indistinguishable_excerpt_groups"] == 0
+    assert "принято" in result["carrier_text"]
+    assert "отменено" in result["carrier_text"]
+    assert len(result["carrier_text"]) <= 6_000
 
 
 def test_structural_overflow_exposes_no_partial_active_carrier() -> None:

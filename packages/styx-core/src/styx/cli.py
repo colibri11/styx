@@ -34,6 +34,32 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_will_recovery(args: argparse.Namespace) -> int:
+    import json
+
+    import psycopg
+
+    from styx.storage.migrate import _resolve_dsn
+    from styx.storage.will_recovery import apply_plan, preview
+
+    if args.apply is not None and not args.act_id:
+        print("--apply требует --act-id", file=sys.stderr)
+        return 2
+    try:
+        with psycopg.connect(_resolve_dsn(["styx"])) as conn:
+            if args.apply is None:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                result = preview(conn, args.agent_id, args.act_id)
+            else:
+                result = apply_plan(conn, args.agent_id, args.act_id, args.apply)
+    except (psycopg.Error, ValueError):
+        # Never print raw database errors, DSNs or act evidence.
+        print("Восстановление недоступно. Проверьте БД, миграции и актуальность плана.", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
 def cmd_reembed(args: argparse.Namespace) -> int:
     """``styx reembed`` — backfill эмбеддингов."""
     import psycopg
@@ -204,6 +230,14 @@ def main(argv: list[str] | None = None) -> int:
     migrate = subparsers.add_parser("migrate", help="Применить миграции БД")
     migrate.add_argument("dsn", nargs="?", help="DSN; иначе из STYX_DATABASE_URL")
     migrate.set_defaults(func=cmd_migrate)
+
+    from uuid import UUID
+
+    recovery = subparsers.add_parser("will-recovery", help="Проверить или повторить редукцию акта")
+    recovery.add_argument("--agent-id", required=True)
+    recovery.add_argument("--act-id", type=UUID)
+    recovery.add_argument("--apply", metavar="PLAN", help="Подтвердить один план повтора")
+    recovery.set_defaults(func=cmd_will_recovery)
 
     reembed = subparsers.add_parser(
         "reembed",

@@ -3701,6 +3701,20 @@ class StyxMemoryCore:
                 if require_fresh and not freshness["fresh"]:
                     raise PredecessorNotReady(freshness["reduction_status"])
                 will = ensure_will_projection(self._conn, self._agent_id)
+                if freshness["reduction_status"] in {
+                    "terminal_failure", "unscheduled", "predecessor_pending",
+                }:
+                    # A previously isolated act can be requested as this turn's
+                    # parent. Never mutate the shared query-independent cache.
+                    from styx.engine import will as volition
+
+                    will.update(formed=False, projection_status="degraded",
+                                continuation=volition.unavailable(withheld=True))
+                    reasons = will["diagnostics"]["continuation_withheld_reasons"]
+                    reasons.append(
+                        "requested_parent_failure" if freshness["reduction_status"] == "terminal_failure"
+                        else "requested_parent_missing"
+                    )
                 traces = strict_reconstruction(
                     self._conn, self._agent_id, query_vector,
                     limit=(self._config.cognition_recall_limit if self._config else 8),
@@ -3835,6 +3849,12 @@ class StyxMemoryCore:
                     **will.get("diagnostics", {}),
                     "carrier_in_prompt": bool(delivered["carrier_text"]),
                     "continuation_in_prompt": "possible_continuation" in shown,
+                    "continuation_prompt_reason": (
+                        None if "possible_continuation" in shown
+                        else "unavailable" if not will["continuation"]["branches"]
+                        else "carrier_clipped" if will["diagnostics"].get("carrier_clipped")
+                        else "prompt_budget"
+                    ),
                     "carrier_unavailable_reason": delivered.get("carrier_unavailable_reason"),
                 }
                 response = {

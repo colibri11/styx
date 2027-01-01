@@ -201,3 +201,41 @@ def test_parallel_confirmation_and_weak_last_observation():
     assert len(result["branches"]) == 1
     weak = projection([first, {**common, "residue_confidence": 0.01}])
     assert weak["branches"][0]["strength"] < 0.01
+
+
+def test_confidence_scales_length_without_rotating_or_moving_the_origin():
+    from math import hypot
+
+    rows = chain("start", "observe", "verify")
+    rows.append(point("d", "check", "b", act="c", residue_ordinal=1))
+    [full] = projection(rows)["branches"]
+    for index, expected in ((2, 0.6), (0, 1 - 0.8 / 3)):
+        changed = deepcopy(rows)
+        changed[index]["residue_confidence"] = 0.2
+        [weak] = projection(changed)["branches"]
+        assert weak["confidence"] == pytest.approx(expected, abs=1e-6)
+        assert weak["magnitude"] == pytest.approx(expected * full["magnitude"], abs=1e-6)
+        assert hypot(*(c["direction"] for c in weak["coordinates"])) == pytest.approx(1, abs=2e-6)
+        for c, f in zip(weak["coordinates"], full["coordinates"], strict=True):
+            for field in ("root", "direction", "now"):
+                assert c[field] == f[field]
+            for field in ("next", "then"):
+                assert c[field] - c["now"] == pytest.approx(expected * (f[field] - f["now"]), abs=2e-6)
+            assert c["velocity"] == pytest.approx(c["direction"] * weak["magnitude"], abs=2e-6)
+    [steady] = projection(chain("same", "same"))["branches"]
+    assert steady["magnitude"] == steady["coordinates"][0]["direction"] == 0
+    assert steady["strength"] > 0
+
+
+def test_legacy_vector_and_invalid_decomposition():
+    from styx.engine.will import Continuation
+
+    obj = projection(chain("a", "b"))
+    branch = obj["branches"][0]
+    branch["magnitude"] = 0
+    with pytest.raises(ValueError):
+        Continuation.model_validate(obj)
+    del branch["magnitude"], branch["confidence"]
+    for coord in branch["coordinates"]:
+        del coord["direction"]
+    assert Continuation.model_validate(obj).model_dump() == obj

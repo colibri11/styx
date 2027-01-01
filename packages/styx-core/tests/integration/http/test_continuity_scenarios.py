@@ -438,7 +438,7 @@ def test_will_is_measurable_offline_and_frozen_until_next_act(stack, monkeypatch
     assert before == counts()
     hypothesis = current["continuation"]
     assert hypothesis["status"] == "directed"
-    assert current["computation_version"] == "causal_continuation_v1"
+    assert current["computation_version"] == "causal_continuation_v2"
     assert "embedding" not in current
     assert client.get("/cognition/will", params={"agent_id": "other"}).status_code == 404
 
@@ -476,7 +476,8 @@ def test_host_preserves_one_continuation_without_using_it_as_evidence(stack, hos
     agent, session = str(uuid.uuid4()), str(uuid.uuid4())
     assert client.post("/context/bootstrap", json={"agent_id": agent, "session_id": session}).is_success
     registry.get(agent).core._embedding = _Embedding()
-    for key in ("wait", "verify", "verify again"):
+    # _hermes_wire declares "review" as the immediate predecessor.
+    for key in ("wait", "verify", "review"):
         _record_decision(client, dsn, agent, key, key)
 
     def fetch(request):

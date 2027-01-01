@@ -238,8 +238,10 @@ export type WillContinuation = {
     points: number;
     strength: number;
     speed: number;
+    confidence?: number;
+    magnitude?: number;
     omitted: number;
-    coordinates: Array<{ root: number; now: number; velocity: number; next: number; then: number }>;
+    coordinates: Array<{ root: number; direction?: number; now: number; velocity: number; next: number; then: number }>;
   }>;
 };
 

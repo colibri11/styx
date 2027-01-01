@@ -637,7 +637,7 @@ OpenClaw v2026.8.2
     "source_count": 27,
     "source_hash": "<sha256>",
     "supports": [],
-    "computation_version": "causal_continuation_v1",
+    "computation_version": "causal_continuation_v2",
     "projection_status": "ready",
     "projection_available": true,
     "covered_line_version": 18,
@@ -650,7 +650,7 @@ OpenClaw v2026.8.2
     "root_count": 3,
     "covered_node_count": 27,
     "carrier_text": "<bounded whole-line carrier>",
-    "carrier_version": "causal_carrier_v3",
+    "carrier_version": "causal_carrier_v4",
     "continuation": {
       "basis": "semantic_roots_1_based",
       "status": "insufficient",
@@ -699,9 +699,23 @@ OpenClaw v2026.8.2
 
 Поле `will_projection.continuation` описывает возможное продолжение линии. В старых снимках оно может отсутствовать или быть `null`. При доставке в контекст гипотеза доступна как `possible_continuation`, а `diagnostics.continuation_in_prompt` равно `true`. Гипотеза исключается из входных свидетельств последующей редукции.
 
+Поле `continuation` версии `causal_continuation_v2` включает `branches[].confidence`, `branches[].magnitude` и `branches[].coordinates[].direction`. [Метод расчёта](WILL.md) использует все координаты, включая не показанные из-за ограничения размера. Снимки v1 сохраняют прежний формат.
+
+В `diagnostics` доступны отдельные счётчики отказов. Их сумма соответствует `reduction_failure_count` в согласованном состоянии журнала.
+
+| Поле | Что учитывается |
+| --- | --- |
+| `required_failure_count` | У отказавшего акта есть зависимый ход по ключу либо ссылке на родителя |
+| `historical_failure_count` | Подтверждена независимость отказа от текущей линии |
+| `unresolved_failure_count` | Недостаточно данных для безопасного исключения |
+
+`continuation_withheld_reasons` перечисляет одновременно действующие причины. Возможны `pending_reduction`, `required_parent_failure`, `unresolved_failure`, `excerpt_collision`, `carrier_unavailable`, `edge_integrity`, `incomplete_graph`, `branch_limit` и `insufficient_evidence`. Для конкретного хода возможны также `requested_parent_failure` и `requested_parent_missing`. При `require_fresh=true` по-прежнему действует проверка предшественника с ответом 409.
+
+Для нового хода `continuation_prompt_reason` равно `null` при доставке гипотезы. Значение `unavailable` означает отсутствие доступной гипотезы, `carrier_clipped` указывает на сокращённый текст, а `prompt_budget` на нехватку места. Эти диагностические поля не содержат фрагментов памяти или идентификаторов сеансов. Полный ответ API содержит личные данные.
+
 `will_projection` не зависит от query. `coverage_hash`/`coverage_count`
 охватывают весь live eligible set, включая quarantined legacy rows и rows без
-embedding, и действующие проверенные связи в журнале. В `causal_carrier_v3`
+embedding, и действующие проверенные связи в журнале. В `causal_carrier_v4`
 пути через замещённые записи восстанавливают порядок активных следов.
 `diagnostics.bridged_edge_count` считает дополнительные связи между ними.
 Эти связи учитываются в `causal_frontier` и не увеличивают `coverage_count`

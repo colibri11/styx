@@ -30,7 +30,7 @@ from styx.engine.causal_graph import active_predecessors, causal_edge_hash
 
 ProjectionStatus = Literal["empty", "provisional", "ready", "degraded"]
 
-ALGORITHM_VERSION = "causal_carrier_v3"
+ALGORITHM_VERSION = "causal_carrier_v4"
 DEFAULT_MAX_SUPPORTS = 8
 DEFAULT_MAX_CARRIER_CHARS = 6_000
 DEFAULT_MAX_EXCERPT_CHARS = 600
@@ -772,6 +772,7 @@ def _render_carrier(
     *,
     roots: Sequence[CarrierSupport],
     max_chars: int,
+    excerpt_cap: int,
 ) -> tuple[str, int, int]:
     """Render every semantic root or return no active carrier.
 
@@ -811,7 +812,7 @@ def _render_carrier(
     if len(minimum) > max_chars:
         return "", 0, 0
 
-    upper = max(len(item["excerpt"]) for item in roots)
+    upper = min(excerpt_cap, max(len(item["excerpt"]) for item in roots))
     low, best = 1, minimum
     while low <= upper:
         middle = (low + upper) // 2
@@ -821,8 +822,35 @@ def _render_carrier(
             low = middle + 1
         else:
             upper = middle - 1
-    excerpt_limit = upper
-    return best, len(roots), excerpt_limit
+    # Preserve ordinary excerpts. Only if two meanings have the same
+    # visible prefix try a contiguous quotation around the first difference.
+    # The final JSON, including any escape expansion, must still fit.
+    if upper >= 12:
+        groups: dict[tuple[str, str], list[CarrierSupport]] = {}
+        for item in roots:
+            key = (item["causal_role"], _bounded_excerpt(item["excerpt"], upper))
+            groups.setdefault(key, []).append(item)
+        changes = []
+        for group in groups.values():
+            texts = [item["excerpt"] for item in group]
+            lo, hi = min(texts), max(texts)
+            if lo == hi:
+                continue
+            pivot = next((i for i, c in enumerate(lo) if hi[i] != c), len(lo))
+            for item in group:
+                text = item["excerpt"]
+                if len(text) > upper:
+                    start = min(len(text) - upper + 1, max(1, pivot - upper // 2))
+                    changes.append((item, text))
+                    item["excerpt"] = "…" + text[start:]
+        if changes:
+            candidate = render(upper)
+            if len(candidate) <= max_chars:
+                best = candidate
+            else:
+                for item, text in changes:
+                    item["excerpt"] = text
+    return best, len(roots), upper
 
 
 def _text_fidelity(roots: Sequence[CarrierSupport], limit: int) -> dict[str, Any]:
@@ -1060,7 +1088,7 @@ def build_causal_carrier(
     root_supports = [
         _support(
             candidate,
-            max_excerpt_chars,
+            len(candidate.trace.content),  # internal only, clipped by the renderer
             root_ancestry.get(candidate.trace.trace_id, {candidate.trace.trace_id}),
         )
         for candidate in frontier_candidates
@@ -1110,6 +1138,7 @@ def build_causal_carrier(
         carrier_text, rendered_count, excerpt_limit = _render_carrier(
             roots=root_supports,
             max_chars=max_carrier_chars,
+            excerpt_cap=max_excerpt_chars,
         )
     else:
         carrier_text, rendered_count, excerpt_limit = "", 0, 0
