@@ -179,8 +179,8 @@ def test_plugin_capability_registered() -> None:
     info = _inspect_plugin_runtime()
     plugin = info.get("plugin", {})
     assert plugin.get("id") == "styx", f"plugin id mismatch: {plugin!r}"
-    assert plugin.get("packageVersion") == "0.8.2"
-    assert plugin.get("builtWithOpenClawVersion") == "2026.12.10"
+    assert plugin.get("packageVersion") == "0.8.3"
+    assert plugin.get("builtWithOpenClawVersion") == "2026.12.23"
     assert plugin.get("hookNames") == []
     assert info.get("diagnostics") == []
     assert plugin.get("activated") is True, (

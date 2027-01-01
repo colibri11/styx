@@ -148,17 +148,40 @@ def test_pre_llm_hook_is_fail_open() -> None:
     assert pre_llm_hook.on_pre_llm_call(user_message="q") is None
 
 
-@pytest.mark.parametrize("limit", [10_000, 16_000])
+def test_spill_budget_does_not_use_another_sessions_window(monkeypatch) -> None:
+    from agent.subagent_lifecycle import bind_subagent_parent
+    from hermes_cli import config
+
+    monkeypatch.setattr(config, "load_config", lambda: {})
+    agent = SimpleNamespace(
+        session_id="other", context_compressor=SimpleNamespace(context_length=128_000),
+    )
+    with bind_subagent_parent(agent):
+        assert pre_llm_hook._hermes_prompt_limit("session-1") == 8_000
+    assert pre_llm_hook._hermes_prompt_limit("session-1") == 8_000
+    monkeypatch.setattr(config, "load_config", lambda: {
+        "hooks": {"output_spill": {"enabled": False}},
+    })
+    assert pre_llm_hook._hermes_prompt_limit("session-1") is None
+
+
+@pytest.mark.parametrize("window, override, limit", [
+    (8192, None, 8_000),
+    (128_000, None, 16_000),
+    (128_000, 10_000, 10_000),
+    (8192, 16_000, 16_000),
+])
 def test_hermes_request_carries_the_complete_rendered_envelope(
-    limit, monkeypatch, tmp_path,
+    window, override, limit, monkeypatch, tmp_path,
 ) -> None:
+    from agent.subagent_lifecycle import bind_subagent_parent
     from agent.turn_context import _collect_pre_llm_call_context, build_api_messages
     from hermes_cli import config, lifecycle
     from styx.storage.cognition import build_system_prompt_addition
 
     spill_config = {"directory": str(tmp_path)}
-    if limit != 10_000:
-        spill_config["max_chars"] = limit
+    if override is not None:
+        spill_config["max_chars"] = override
     monkeypatch.setattr(config, "load_config", lambda: {
         "hooks": {"output_spill": spill_config}
     })
@@ -201,17 +224,19 @@ def test_hermes_request_carries_the_complete_rendered_envelope(
     _agent_session.set_session("agent-a", CoreClient(token=""))
     agent = SimpleNamespace(
         session_id="session-1", model="test-model", _current_turn_timestamp=0,
+        context_compressor=SimpleNamespace(context_length=window),
         _copy_reasoning_content_for_api=lambda *_: None,
         _should_sanitize_tool_calls=lambda: False, ephemeral_system_prompt="",
     )
     messages = [{"role": "user", "content": "Продолжим"}]
-    context = _collect_pre_llm_call_context(
-        agent, effective_task_id="task", turn_id="turn-1",
-        original_user_message="Продолжим", messages=messages, conversation_history=[],
-    )
+    with bind_subagent_parent(agent):
+        context = _collect_pre_llm_call_context(
+            agent, effective_task_id="task", turn_id="turn-1",
+            original_user_message="Продолжим", messages=messages, conversation_history=[],
+        )
     wire, _ = build_api_messages(
         agent, messages, current_turn_user_idx=0, ext_prefetch_cache="",
-        plugin_user_context=context, moa_config=None, active_system_prompt="",
+        plugin_user_context=context, active_system_prompt="",
     )
 
     assert len(rendered) == 1
@@ -219,13 +244,22 @@ def test_hermes_request_carries_the_complete_rendered_envelope(
     assert wire == [{"role": "user", "content": "Продолжим\n\n" + rendered[0]}]
     assert not list(tmp_path.rglob("*.txt"))
     body = json.loads(rendered[0].splitlines()[1])
-    assert body["technical_projection"]["carrier_text"] == carrier
+    projection = body["technical_projection"]
+    if limit == 8_000:
+        # The complete carrier and observations cannot fit together.
+        assert projection["projection_available"] is False
+        assert projection["carrier_unavailable_reason"] == "complete_carrier_exceeds_prompt_budget"
+        assert projection["carrier_text"] == ""
+    else:
+        assert projection["carrier_text"] == carrier
     assert [item["observation_id"] for item in body["observations"]] == [
         item["observation_id"] for item in observations
     ]
     delivered_ids = [item["memory_id"] for item in body["reconstructed_subjective_traces"]]
     assert delivered_ids == [item["memory_id"] for item in traces[:len(delivered_ids)]]
-    if limit == 10_000:
+    if limit == 8_000:
+        assert not delivered_ids
+    elif limit < 16_000:
         assert 0 < len(delivered_ids) < len(traces)
     else:
         assert len(delivered_ids) == len(traces)
@@ -237,7 +271,7 @@ def test_oversized_response_from_old_core_does_not_ack_snapshot(monkeypatch, cap
         def cognition_preturn(self, agent_id, **kwargs):
             return {"snapshot_token": "unseen", "system_prompt_addition": "x" * 10_001}
 
-    monkeypatch.setattr(pre_llm_hook, "_hermes_prompt_limit", lambda: 10_000)
+    monkeypatch.setattr(pre_llm_hook, "_hermes_prompt_limit", lambda session_id: 10_000)
     _agent_session.set_session("agent-a", OldCore())
 
     result = pre_llm_hook.on_pre_llm_call(

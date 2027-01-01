@@ -1,6 +1,6 @@
 # styx — OpenClaw plugin (TypeScript)
 
-Версия плагина в исходниках Styx v1.0.22 — **0.8.2**.
+Версия плагина в исходниках Styx v1.0.25 — **0.8.3**.
 Требуется Node **>=24.16.0 <25 или >=26.1.0**; Node 22 и 25 не поддерживаются.
 
 OpenClaw plugin под `~/.openclaw/plugins/styx/`. Подключает Styx-core
@@ -8,7 +8,7 @@ OpenClaw plugin под `~/.openclaw/plugins/styx/`. Подключает Styx-co
 durable context engine (`api.registerContextEngine`).
 
 Требуется **OpenClaw >= 2026.12.5**. Плагин собирается и проверяется с
-точно закреплённым OpenClaw **2026.12.10** из lock-файла. Он объявляет current-turn fence и atomic
+точно закреплённым OpenClaw **2026.12.23** из lock-файла. Он объявляет current-turn fence и atomic
 idempotent advancement, поэтому OpenClaw не деградирует persistent turn к
 legacy context engine.
 
@@ -50,8 +50,8 @@ social surface остаётся deny-by-default.
 
 ## Связь с Docker-стеком
 
-Эта папка bind-mount'ится в openclaw-контейнеры как
-`/home/node/.openclaw/plugins/styx:rw`:
+В `/home/node/.openclaw/plugins/styx` монтируются только `dist/`, `skills/`,
+`package.json` и `openclaw.plugin.json` в режиме чтения. Контейнеры:
 - `openclaw-gateway` — runtime
 - `openclaw-cli`     — для `openclaw plugins install/inspect/...`
 
@@ -115,7 +115,21 @@ docker compose -f docker/docker-compose.test.yml exec openclaw-cli \
   node -e "fetch('http://styx-daemon:8788/healthz').then(r=>r.json()).then(console.log)"
 ```
 
-При разработке через bind mount зарегистрируйте путь командой
+Для ручной установки из `extensions/styx` подготовьте отдельный каталог.
+При подключении дерева разработки вместе с `node_modules` OpenClaw 2026.12.23
+может сообщить о конфликте записей пакета (`conflicting child rows`).
+
+```sh
+npm ci
+npm run build
+plugin_dir="$HOME/.openclaw/plugins/styx"
+mkdir -p "$plugin_dir"
+cp -R dist skills package.json openclaw.plugin.json "$plugin_dir/"
+openclaw plugins install --link --force --accept-capabilities "$plugin_dir"
+openclaw plugins inspect styx --runtime --json
+```
+
+В тестовом Compose скрипт запуска регистрирует путь командой
 `openclaw plugins install --link --force --accept-capabilities <path>`
 до старта Gateway. Она сохраняет managed install record; bare load path
 не сохраняет provenance и capability acceptance в новом OpenClaw.

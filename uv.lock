@@ -1281,7 +1281,7 @@ wheels = [
 
 [[package]]
 name = "styx-core"
-version = "1.10.1"
+version = "1.10.2"
 source = { editable = "packages/styx-core" }
 dependencies = [
     { name = "fastapi" },
@@ -1325,7 +1325,7 @@ provides-extras = ["local", "dev"]
 
 [[package]]
 name = "styx-hermes"
-version = "1.8.6"
+version = "1.8.7"
 source = { editable = "packages/styx-hermes" }
 dependencies = [
     { name = "jsonschema" },

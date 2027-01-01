@@ -1,6 +1,6 @@
 {
   "name": "@styx/openclaw-plugin",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "private": true,
   "type": "module",
   "description": "Styx self-hosted memory/context integration for OpenClaw.",
@@ -13,8 +13,8 @@
       "minGatewayVersion": "2026.12.5"
     },
     "build": {
-      "openclawVersion": "2026.12.10",
-      "pluginSdkVersion": "2026.12.10"
+      "openclawVersion": "2026.12.23",
+      "pluginSdkVersion": "2026.12.23"
     }
   },
   "scripts": {
@@ -28,7 +28,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.7.5",
-    "openclaw": "2026.12.10",
+    "openclaw": "2026.12.23",
     "typescript": "^5.6.3"
   },
   "engines": {

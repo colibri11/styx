@@ -13,6 +13,17 @@
 
 ## 0. Breaking changes при апгрейде
 
+### v1.0.25 — Hermes v1.1.2 и OpenClaw 2026.12.23
+
+Обновите адаптер Hermes вместе с хостом, чтобы согласовать размер вставки
+с окном модели. Для OpenClaw [пересоберите и подключите расширение](../extensions/styx/README.md)
+из отдельного каталога без `node_modules`. Сохраните привязку движка контекста
+Styx. Для записи через `commitTurn` дополнительные права на сообщения
+при сжатии и сбросе сессии не требуются. Схема Styx остаётся 0016.
+
+[Hermes v1.1.2](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.2) ·
+[OpenClaw 2026.12.23](https://github.com/openclaw/openclaw/blob/v2026.12.23/CHANGELOG/2026.12.23.md)
+
 ### v1.0.24 — пропуск циклических планов консолидации
 
 Обновите ядро до 1.10.1 и пакет Hermes до 1.8.6. При обновлении с v1.0.23
@@ -293,7 +304,7 @@ Hermes-профиль) когда-либо выставлялись любые �
 
 | Компонент | Версия | Зачем |
 |---|---|---|
-| Hermes Agent | точный tag `v1.0.3` | Проверенный canonical cognition host-контракт |
+| Hermes Agent | точный tag `v1.1.2` | Проверенный canonical cognition host-контракт |
 | PostgreSQL | 18+ с расширением `pgvector` | Long-tier memories + working_set persistence |
 | styx-core[local] | из lock-файла | Встроенная EmbeddingGemma, 768 координат |
 | Python | 3.11+ | Для `styx-core` daemon (минимальный slim Python) |
@@ -311,15 +322,15 @@ CREATE EXTENSION IF NOT EXISTS vector;
 ### 2.1. Hermes Agent
 
 Для canonical `/cognition/{preturn,commit}` deployment установите точно Hermes
-Agent tag `v1.0.3`. Docker-путь ниже пинит официальный
-образ `nousresearch/hermes-agent:v1.0.3`; host-install должен быть закреплён
+Agent tag `v1.1.2`. Docker-путь ниже пинит официальный
+образ `nousresearch/hermes-agent:v1.1.2`; host-install должен быть закреплён
 на том же релизе, а не следовать `main` или непинованному installer channel.
 
 Upstream installer поддерживает pin через `--branch`; до attach Styx проверьте
 его canonical version output:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh \
-  | bash -s -- --branch v1.0.3
+  | bash -s -- --branch v1.1.2
 hermes --version
 # Сверьте release tag и image/source revision: см. pins ниже.
 ```
@@ -403,7 +414,9 @@ hooks:
 отдельно к выводу каждого хука профиля, поэтому увеличение затронет также
 другие хуки этого профиля. Оставьте механизм ограничения включённым.
 
-Стандартный лимит Hermes 1.0 составляет 10 000 символов. Начиная со Styx
+В Hermes v1.1.2 лимит по умолчанию зависит от окна модели. Вне активной
+сессии Styx использует безопасный минимум 8 000 символов. Явный лимит
+профиля имеет приоритет. Верхняя граница Styx остаётся 16 000 символов. Начиная со Styx
 `v1.0.19` адаптер `1.8.1` и ядро `1.7.2` согласуют этот лимит при сборке
 вставки. При обновлении сначала замените `styx-daemon`, затем обновите
 адаптер и перезапустите Hermes штатным способом для вашего деплоя.
@@ -729,7 +742,7 @@ curl -s http://127.0.0.1:8788/openapi.json | jq '.paths | keys'
 curl -fsS http://127.0.0.1:8788/openapi.json | jq -e \
   '.paths["/cognition/preturn"] and .paths["/cognition/commit"]'
 
-# Из Hermes-process (one-shot turn; актуальный проверенный host — v1.0.3,
+# Из Hermes-process (one-shot turn; актуальный проверенный host — v1.1.2,
 # subcommand — chat, не ask)
 hermes chat -q "Привет"  # в логах: "StyxMemoryProvider initialized" + "Styx pre_llm_call hook зарегистрирован"
 ```
@@ -871,11 +884,11 @@ docker compose -f docker/docker-compose.test.yml --env-file .env up -d --build
 для Hermes и воспроизводимые host pins. Canonical defaults:
 
 ```dotenv
-HERMES_IMAGE=nousresearch/hermes-agent:v1.0.3
-OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.12.10
+HERMES_IMAGE=nousresearch/hermes-agent:v1.1.2
+OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.12.23
 ```
 
-OpenClaw `2026.12.10` совпадает с plugin SDK в `extensions/styx/package-lock.json`.
+OpenClaw `2026.12.23` совпадает с plugin SDK в `extensions/styx/package-lock.json`.
 Override `OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:latest` разрешён только как
 отдельный latest-compat lane: его результат документируется отдельно и не
 заменяет canonical pin. Аналогично, override `HERMES_IMAGE` не считается
@@ -903,11 +916,11 @@ gateway run`. Поэтому:
   в secret/environment scope профиля или `daemon_url` в его `styx.json`.
   Legacy `STYX_DATABASE_URL`/`database_url` также остаётся маркером настройки;
   сам адаптер работает по HTTP и не требует DSN базы в каждом профиле.
-- **`HERMES_IMAGE` — exact `nousresearch/hermes-agent:v1.0.3`** для
+- **`HERMES_IMAGE` — exact `nousresearch/hermes-agent:v1.1.2`** для
   canonical contract; override обязан оставаться s6-overlay образом и является
   отдельным compat lane (нужно для маршрутизации gateway-CMD через
   `main-wrapper.sh`).
 - **Production Compose обязан задать `command: ["gateway","run"]`**:
-  официальный образ v1.0.3 не задаёт Docker CMD. В test-стеке команда —
+  официальный образ v1.1.2 не задаёт Docker CMD. В test-стеке команда —
   `["sleep","infinity"]` (контейнер живёт для
   `docker compose exec ... pytest` / `docker exec ... styx-hermes-setup`).

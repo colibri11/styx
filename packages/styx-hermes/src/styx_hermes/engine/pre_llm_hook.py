@@ -10,6 +10,7 @@ agent_id discovery: ``_agent_session`` set'ится при
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 from typing import Any
@@ -85,13 +86,26 @@ def _is_not_found(exc: Exception) -> bool:
     return getattr(response, "status_code", None) == 404
 
 
-def _hermes_prompt_limit() -> int | None:
+def _hermes_prompt_limit(session_id: str) -> int | None:
     """Resolve the spill limit in the active Hermes profile, as the host does."""
     try:
         from agent.hook_output_spill import get_spill_config
     except ImportError:
         return None  # Hosts without hook output spill.
-    config = get_spill_config()
+    if "default_max_chars" in inspect.signature(get_spill_config).parameters:
+        from agent.subagent_lifecycle import get_active_subagent_parent
+        from tools.results import budget_for_context_window
+
+        # Mirror Hermes 1.1.2 turn_context. Outside a bound turn (or in
+        # another session), use the smallest possible host budget.
+        agent = get_active_subagent_parent()
+        window = 1
+        if session_id and getattr(agent, "session_id", None) == session_id:
+            window = getattr(getattr(agent, "context_compressor", None), "context_length", None)
+        budget = budget_for_context_window(window)
+        config = get_spill_config(default_max_chars=budget.default_result_size)
+    else:
+        config = get_spill_config()
     return config["max_chars"] if config["enabled"] else None
 
 
@@ -126,7 +140,7 @@ def on_pre_llm_call(**hermes_kwargs: Any) -> dict[str, str] | None:
     )
     if not messages and user_text:
         messages = [{"role": "user", "content": user_text}]
-    host_limit = _hermes_prompt_limit()
+    host_limit = _hermes_prompt_limit(session_id)
     prompt_max_chars = (
         host_limit if host_limit is not None and host_limit < _STYX_PROMPT_MAX_CHARS
         else None

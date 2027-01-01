@@ -427,10 +427,10 @@ curl http://127.0.0.1:8788/healthz
 
 - **Hermes Agent** — `styx-hermes-setup --hermes-home ~/.hermes`;
   general plugin подхватывается через entry-point `hermes_agent.plugins`.
-  Текущий проверенный host — Hermes Agent `v1.0.3`.
+  Текущий проверенный host — Hermes Agent `v1.1.2`.
 - **OpenClaw** — `extensions/styx/` подключается через
   `openclaw plugins install --link`; поддерживается OpenClaw `>=2026.12.5`,
-  сборка и runtime-контракт проверены на `v2026.12.10`.
+  сборка и runtime-контракт проверены на `v2026.12.23`.
 
 Полный production runbook — [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
@@ -475,14 +475,14 @@ Ollama и OpenAI-совместимые API доступны как опции.
 ## Статус
 
 Актуальный опубликованный релиз репозитория —
-[`v1.0.24`](https://github.com/colibri11/styx/releases/tag/v1.0.24).
-В него входят `styx-core 1.10.1`, `styx-hermes 1.8.6` и OpenClaw plugin `0.8.2`.
+[`v1.0.25`](https://github.com/colibri11/styx/releases/tag/v1.0.25).
+В него входят `styx-core 1.10.2`, `styx-hermes 1.8.7` и OpenClaw plugin `0.8.3`.
 Пакеты сохраняют независимую нумерацию; история и состав checkpoint'ов — в
 [`CHANGELOG.md`](CHANGELOG.md).
 
 Styx поддерживает встроенные эмбеддинги и [офлайн-переход с Ollama](docs/OLLAMA_TO_LOCAL.md).
 Схема остаётся на `0016`. Для более ранних схем выполните `styx migrate`.
 Изменения описаны в [changelog](CHANGELOG.md).
-Совместимость проверена с Hermes `v1.0.3` и OpenClaw `2026.12.10`.
+В текущих исходниках совместимость проверена с Hermes `v1.1.2` и OpenClaw `2026.12.23`.
 Требования OpenClaw к Node:
 `>=24.16.0 <25 || >=26.1.0`. Подробности перехода — в runbook.
