@@ -12,7 +12,8 @@ from styx.storage.act_reduction import apply_act_reduction, load_act_reduction_i
 from styx.storage.causal_graph import apply_causal_forgetting, apply_causal_transform
 from styx.storage.queries import AgentScopedQueries
 
-from styx_cognition_fixture import _Embedding, _reduction_input_hash, stack  # noqa: F401
+from styx_cognition_fixture import _Embedding, _reduction_input_hash
+from styx_cognition_fixture import stack as stack  # noqa: PLC0414 - re-export pytest fixture
 from styx_host_probes import (
     _hermes_wire, _openclaw_wire, _probe_expectation, _probe_local_choice, _probe_shipment, _probe_transfer,
 )
@@ -387,3 +388,118 @@ def test_parentless_siblings_use_only_their_frozen_frontier(stack, prior):
         for branch in branches:
             row = conn.execute("SELECT residue_predecessors FROM memories WHERE id=%s", (branch,)).fetchone()
             assert row == ([str(root)] if prior else [],)
+
+
+def test_will_is_measurable_offline_and_frozen_until_next_act(stack, monkeypatch):
+    from styx.host_model import HostChatClient
+    from styx.llm import OllamaChatClient, OpenAIChatClient
+
+    client, dsn = stack
+    agent = str(uuid.uuid4())
+    scope = {"agent_id": agent}
+    assert client.post("/context/bootstrap", json=scope).is_success
+    registry.get(agent).core._embedding = _Embedding()
+    for label in ("trust", "hesitate", "verify"):
+        _record_decision(client, dsn, agent, label, label)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("measuring will must not invoke generation, embedding or wake-up")
+
+    def inspect():
+        result = client.get("/cognition/will", params=scope)
+        assert result.status_code == 200, result.text
+        assert result.headers["cache-control"] == "no-store"
+        return result.json()
+
+    def counts():
+        with psycopg.connect(dsn) as conn:
+            return conn.execute(
+                "SELECT (SELECT count(*) FROM cognitive_snapshots), "
+                "(SELECT count(*) FROM cognitive_acts), (SELECT count(*) FROM llm_tasks), "
+                "(SELECT count(*) FROM memories)"
+            ).fetchone()
+
+    for provider in (HostChatClient, OllamaChatClient, OpenAIChatClient):
+        monkeypatch.setattr(provider, "chat_json", forbidden)
+    before = counts()
+    with monkeypatch.context() as guard:
+        guard.setattr(registry, "note_activity", forbidden)
+        guard.setattr(_Embedding, "embed", forbidden)
+        current = inspect()
+        assert current == inspect()
+        # An old clean cache is upgraded without incrementing the line version.
+        with psycopg.connect(dsn) as conn:
+            conn.execute(
+                "UPDATE will_projections SET computation_version='causal_carrier_v1', "
+                "carrier_payload=carrier_payload-'continuation' WHERE agent_id=%s",
+                (agent,),
+            )
+        assert current == inspect()
+    assert before == counts()
+    hypothesis = current["continuation"]
+    assert hypothesis["status"] == "directed"
+    assert current["computation_version"] == "causal_continuation_v1"
+    assert "embedding" not in current
+    assert client.get("/cognition/will", params={"agent_id": "other"}).status_code == 404
+
+    request = {**scope, "host_key": "continuing", "messages": [], "query": "change topic"}
+    frozen = client.post("/cognition/preturn", json=request).json()
+    shown = json.loads(frozen["system_prompt_addition"].split("\n")[1])
+    assert shown["possible_continuation"] == hypothesis
+    assert frozen["will_projection"]["diagnostics"]["continuation_in_prompt"]
+    assert frozen["will_projection"]["continuation"] == hypothesis
+    # A later act does not retroactively change the preturn already delivered.
+    _record_decision(client, dsn, agent, "later", "trust")
+    assert client.post("/cognition/preturn", json=request).json() == frozen
+    assert inspect()["continuation"] != hypothesis
+    response = client.post("/cognition/commit", json={
+        **scope, "host_key": request["host_key"], "snapshot_token": frozen["snapshot_token"],
+        "assistant_response": "Reviewed",
+    })
+    assert response.is_success, response.text
+    act = response.json()["act_id"]
+    assert inspect()["continuation"]["status"] == "withheld"
+    with psycopg.connect(dsn) as conn:
+        evidence = load_act_reduction_input(conn, agent, act)
+        assert "possible_continuation" not in json.dumps(evidence["input_snapshot"])
+        apply_act_reduction(
+            conn, agent, act, reducer_version="act_residue_v1",
+            input_hash=reduction_input_hash(evidence), residues=[],
+        )
+    assert inspect()["continuation"]["branches"]
+
+
+@pytest.mark.skipif(os.getenv("STYX_HOST_PROBE") != "1", reason="requires built SDK and Hermes checkout")
+@pytest.mark.parametrize("host", ["hermes", "openclaw"])
+def test_host_preserves_one_continuation_without_using_it_as_evidence(stack, host, monkeypatch, tmp_path):
+    client, dsn = stack
+    agent, session = str(uuid.uuid4()), str(uuid.uuid4())
+    assert client.post("/context/bootstrap", json={"agent_id": agent, "session_id": session}).is_success
+    registry.get(agent).core._embedding = _Embedding()
+    for key in ("wait", "verify", "verify again"):
+        _record_decision(client, dsn, agent, key, key)
+
+    def fetch(request):
+        reply = client.post("/cognition/preturn", json=request)
+        assert reply.is_success, reply.text
+        snapshot = reply.json()
+        assert snapshot["will_projection"]["diagnostics"]["continuation_in_prompt"]
+        assert snapshot["will_projection"]["continuation"]["status"] == "directed"
+        return snapshot
+
+    wire, commit = (_hermes_wire(fetch, agent, session, False, monkeypatch, tmp_path)
+                    if host == "hermes" else _openclaw_wire(fetch, agent, session, False))
+    assert wire.count('"possible_continuation"') == 1
+    reply = client.post("/cognition/commit", json=commit)
+    assert reply.is_success, reply.text
+    with psycopg.connect(dsn) as conn:
+        evidence = load_act_reduction_input(conn, agent, reply.json()["act_id"])
+        assert "possible_continuation" not in json.dumps(evidence["input_snapshot"])
+
+
+def test_will_requires_configured_daemon_auth(stack):
+    from dataclasses import replace
+
+    client, _ = stack
+    client.app.state.config = replace(client.app.state.config, http_token="test-only")
+    assert client.get("/cognition/will", params={"agent_id": "a"}).status_code == 401

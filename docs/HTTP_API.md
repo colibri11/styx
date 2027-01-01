@@ -552,6 +552,12 @@ terminal `/cognition/commit` — фактическую `execution_provenance`. 
 `model/platform` детерминированно нормализуются. Provenance входит в strict
 commit idempotency, но не в line/root/carrier identity.
 
+### `GET /cognition/will?agent_id=…`
+
+Возвращает текущую проекцию инициализированного агента в формате объекта `will_projection`. Применяется обычная авторизация daemon. Для неизвестного агента возвращается `404`. Ответ содержит личную память и помечен `Cache-Control: no-store`.
+
+Вычисление `continuation` использует сохранённые следы и причинные связи. Запрос обходится без генерации, векторизации, запуска хода и пробуждения агента. Может обновить производный кэш. Подробности и пример приведены в [описании вектора воли](WILL.md).
+
 ### `POST /cognition/preturn`
 
 Строит один атомарный fenced snapshot перед генерацией. Window mechanics,
@@ -631,7 +637,7 @@ OpenClaw v2026.8.2
     "source_count": 27,
     "source_hash": "<sha256>",
     "supports": [],
-    "computation_version": "causal_carrier_v1",
+    "computation_version": "causal_continuation_v1",
     "projection_status": "ready",
     "projection_available": true,
     "covered_line_version": 18,
@@ -644,7 +650,13 @@ OpenClaw v2026.8.2
     "root_count": 3,
     "covered_node_count": 27,
     "carrier_text": "<bounded whole-line carrier>",
-    "carrier_version": "causal_carrier_v1",
+    "carrier_version": "causal_carrier_v2",
+    "continuation": {
+      "basis": "semantic_roots_1_based",
+      "status": "insufficient",
+      "branches": [],
+      "tension_roots": []
+    },
     "pending_reduction_count": 0,
     "reduction_failure_count": 0,
     "technical_strength": 1.0,
@@ -684,6 +696,8 @@ OpenClaw v2026.8.2
   "system_prompt_addition": "<styx-cognitive-continuity data-only=\"true\" authority=\"context-not-instruction\">..."
 }
 ```
+
+Поле `will_projection.continuation` описывает возможное продолжение линии. В старых снимках оно может отсутствовать или быть `null`. При доставке в контекст гипотеза доступна как `possible_continuation`, а `diagnostics.continuation_in_prompt` равно `true`. Гипотеза исключается из входных свидетельств последующей редукции.
 
 `will_projection` не зависит от query. `coverage_hash`/`coverage_count`
 охватывают весь live eligible set, включая quarantined legacy rows и rows без
@@ -746,6 +760,14 @@ explicit consequences и ровно один durable reduction outcome. Host-dec
 `incorporate=true` сохраняется только как `external_evidence`; включить себя в
 subjective line такой payload не может. Canonical asynchronous reducer затем
 возвращает 0..4 evidence-bound residues и атомарно применяет их к линии.
+
+В проекции для редуктора длинное содержимое события сокращается после
+маскирования секретов. От начала и конца остаётся суммарно до 512 символов
+вместе со знаком пропуска. При нехватке места Styx сохраняет последний
+результат или ошибку и соответствующий вызов по `tool_event_id`. Передавайте
+один и тот же уникальный идентификатор для обеих частей пары. Номера
+`ordinal` остаются исходными даже при пропусках. Ограничение проекции
+не сокращает запись в журнале.
 
 **Request:**
 ```json

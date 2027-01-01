@@ -22,7 +22,8 @@ from styx.storage.act_reduction import (
     mark_act_reduction_running,
 )
 
-from styx_cognition_fixture import _Embedding, _FailingEmbedding, _reduction_input_hash, stack  # noqa: F401
+from styx_cognition_fixture import _Embedding, _FailingEmbedding, _reduction_input_hash
+from styx_cognition_fixture import stack as stack  # noqa: PLC0414 - re-export pytest fixture
 
 
 pytestmark = pytest.mark.skipif(
@@ -73,6 +74,7 @@ def test_new_preturn_uses_retained_graph_after_operation(stack, operation):
     foreign = seed(agent + "-other", "foreign-marker")
     a, b, c = [seed(agent, label) for label in ("first-marker", "old-marker", "last-marker")]
     old = read("before")
+    assert old["will_projection"]["continuation"]["branches"][0]["points"] == 3
     assert "old-marker" in old["system_prompt_addition"]
     assert str(b) in {row["memory_id"] for row in old["reconstruction"]["traces"]}
     expected = {c}
@@ -104,6 +106,12 @@ def test_new_preturn_uses_retained_graph_after_operation(stack, operation):
     registry.reset_all()
     bootstrap(agent)
     fresh = read("after")
+    trajectory = fresh["will_projection"]["continuation"]
+    assert trajectory != old["will_projection"]["continuation"]
+    assert all(
+        coord["root"] <= fresh["will_projection"]["root_count"]
+        for branch in trajectory["branches"] for coord in branch["coordinates"]
+    )
     assert {uuid.UUID(r["memory_id"]) for r in fresh["reconstruction"]["traces"]} == expected
     for text in (fresh["will_projection"]["carrier_text"], fresh["system_prompt_addition"]):
         assert "old-marker" not in text and "foreign-marker" not in text
@@ -1283,3 +1291,54 @@ def test_cancelled_generation_releases_dependent_turn_without_new_decision(stack
     with psycopg.connect(dsn) as conn:
         assert conn.execute("SELECT task_id,residue_count FROM cognitive_act_reductions WHERE act_id=%s",
                             (cancelled.json()["act_id"],)).fetchone() == (None, 0)
+
+
+def test_action_reduction_keeps_the_last_pair_from_the_committed_journal(stack):
+    from styx.workers.handlers.act_residue import (
+        MAX_PROMPT_CHARS,
+        _project_input,
+        _projection_size,
+    )
+
+    client, dsn = stack
+    agent = "last-pair"
+    assert client.post("/context/bootstrap", json={"agent_id": agent}).is_success
+    events = [
+        {"kind": kind, "tool_event_id": f"call-{i}", "name": "run", "content": "x" * 700}
+        for i in range(32)
+        for kind in ("call", "result")
+    ]
+    events[-1]["content"] = "check " + "x" * 7988 + "DENIED"
+    response = client.post(
+        "/cognition/commit",
+        json={"agent_id": agent, "host_key": "many-pairs", "tool_events": events},
+    )
+    assert response.is_success, response.text
+    act = uuid.UUID(response.json()["act_id"])
+    with psycopg.connect(dsn) as db:
+        raw = load_act_reduction_input(db, agent, act)
+        prompt, coordinates = _project_input(raw, agent_id=agent, act_id=act)
+        assert _projection_size(prompt) <= MAX_PROMPT_CHARS
+        assert prompt["actions_truncated"] and prompt["action_count"] == 64
+        call, result = prompt["actions"][-2:]
+        assert (call["ordinal"], result["ordinal"]) == (62, 63)
+        assert {62, 63} <= coordinates.action_ordinals
+        assert result["content"].startswith("check ") and result["content"].endswith("DENIED")
+        assert len(raw["actions"][-1]["content"]) == 8000
+        apply_act_reduction(
+            db,
+            agent,
+            act,
+            reducer_version="act_residue_v1",
+            input_hash=_reduction_input_hash(db, agent, act),
+            residues=[
+                {
+                    "kind": "episode",
+                    "causal_role": "updated_belief",
+                    "content": "Отказано в доступе.",
+                    "confidence": 0.9,
+                    "embedding": _Embedding().embed("DENIED"),
+                    "evidence_refs": [{"source": "action", "ordinal": n} for n in (62, 63)],
+                }
+            ],
+        )

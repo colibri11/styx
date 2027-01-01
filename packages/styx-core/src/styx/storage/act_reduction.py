@@ -574,6 +574,7 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
     details_omitted = "details_omitted" in raw
     raw_keys = set(raw)
     raw_keys.discard("world_context")
+    raw_keys.discard("possible_continuation")
     current_top = (
         _PROMPT_TOP_KEYS | {"details_omitted"}
         if details_omitted else _PROMPT_TOP_KEYS
@@ -878,6 +879,20 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
             "content": redact_journal_text(item["content"], limit=600),
             "score": round(float(score), 6),
         })
+
+    if "possible_continuation" in raw:
+        from styx.engine.will import Continuation
+
+        # This hypothesis was visible, but is never evidence for new memories.
+        if (
+            details_omitted or prompt_shape != "observations" or technical_shape != "full"
+            or not technical["formed"] or projection_status != "ready" or not projection_available
+        ):
+            raise ActReductionConflict("invalid continuation envelope")
+        try:
+            Continuation.model_validate(raw["possible_continuation"]).check_visible(root_count)
+        except ValueError:
+            raise ActReductionConflict("invalid continuation coordinates") from None
 
     world_fields = {}
     if "world_context" in raw:

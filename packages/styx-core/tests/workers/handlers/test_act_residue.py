@@ -959,3 +959,62 @@ def test_world_tags_survive_worker_without_becoming_new_evidence(monkeypatch):
     for invalid in [[hint] * 5, [{"agent_id":"foreign", **hint}], [{**hint, "origin":"certified"}]]:
         with pytest.raises(ValueError):
             _validate_response(_residue_response(world=invalid), coordinates)
+
+
+@pytest.mark.parametrize("count", [1, 31])
+@pytest.mark.parametrize("kind", ["result", "error"])
+def test_projection_keeps_final_outcome_and_matching_call(count, kind):
+    act_id = uuid.uuid4()
+    raw = _raw_input(act_id)
+    # Parallel calls with the same name, completing out of order. Only the
+    # full identifiers distinguish calls; a new one starts after the result.
+    events = raw["actions"] = []
+    for i in [*range(count), *reversed(range(count))]:
+        events.append(
+            {
+                "ordinal": len(events),
+                "event_id": "e" * 128 + str(i),
+                "kind": "call" if len(events) < count else kind,
+                "name": "check",
+                "content": "start " + "x" * 7900,
+            }
+        )
+    events.append({"ordinal": len(events), "kind": "call", "event_id": "new"})
+    outputs = []
+    for status in ("PASSED", "DENIED"):
+        events[-2]["content"] = "begin " + "x" * 7800 + " token=secret-value " + status
+        projection, coordinates = _project_input(raw, agent_id="agent-a", act_id=act_id)
+        assert _projection_size(projection) <= MAX_PROMPT_CHARS
+        assert projection["action_count"] == len(events)
+        shown = {item["ordinal"]: item for item in projection["actions"]}
+        assert list(shown) == sorted(shown) and coordinates.action_ordinals == set(shown)
+        assert 0 in shown and 2 * count - 1 in shown
+        for i in range(count):
+            assert (i in shown) == (2 * count - 1 - i in shown)
+        content = shown[2 * count - 1]["content"]
+        assert "secret-value" not in content and len(content) <= subject.MAX_EVENT_CONTENT_CHARS
+        assert content.startswith("begin ") and content.endswith(status)
+        outputs.append(content)
+    assert outputs[0] != outputs[1]
+
+
+def test_projection_escaped_budget_preserves_anonymous_pair_and_redacts_before_cut():
+    act_id = uuid.uuid4()
+    raw = _raw_input(act_id)
+    raw["channel_input"] = raw["channel_output"] = {str(i): "\\" * 1000 for i in range(5)}
+    raw["actions"] = [
+        {"ordinal": i, "name": "run", "kind": "call", "content": "\x01" * 2000} for i in range(63)
+    ]
+    raw["actions"].append(
+        {
+            "ordinal": 63,
+            "name": "run",
+            "kind": "result",
+            "content": "start " + "\x01" * 800 + " token=" + "private" * 100 + " PASSED",
+        }
+    )
+    projection, coordinates = _project_input(raw, agent_id="agent-a", act_id=act_id)
+    assert _projection_size(projection) <= MAX_PROMPT_CHARS
+    assert projection["actions_truncated"] and {62, 63} <= coordinates.action_ordinals
+    content = projection["actions"][-1]["content"]
+    assert "private" not in content and content.endswith("PASSED")

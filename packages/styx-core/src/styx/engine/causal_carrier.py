@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Iterable, Literal, Mapping, Sequence, TypedDict
 
+from styx.engine import will
 from styx.engine.causal_graph import causal_edge_hash
 
 ProjectionStatus = Literal["empty", "provisional", "ready", "degraded"]
@@ -91,6 +92,7 @@ class CausalCarrierProjection(TypedDict):
     covered_node_count: int
     carrier_text: str
     supports: list[CarrierSupport]
+    continuation: dict[str, Any]
     technical_strength: float
     coherence: float | None
     diagnostics: dict[str, Any]
@@ -116,6 +118,8 @@ class _Trace:
     residue_ordinal: int | None
     source_coordinate_invalid: bool
     affect_hash: str
+    confidence: float
+    affect_intensity: float
     classification: Literal["validated", "quarantine"]
     unfenced_validated: bool
     causal_node_hash: str | None
@@ -214,6 +218,20 @@ def _source_integer(value: Any, *, minimum: int) -> tuple[int | None, bool]:
     if parsed < minimum or str(parsed) != str(value).strip():
         return None, True
     return parsed, False
+
+
+def _unit_interval(value: Any, default: float) -> float:
+    return float(value) if type(value) in (int, float) and 0 <= value <= 1 else default
+
+
+def _affect_intensity(value: Any) -> float:
+    if not isinstance(value, Mapping) or value.get("cause_status") in ("resolved", "superseded"):
+        return 0.0
+    delta = [value.get(name + "_delta") for name in ("valence", "arousal", "dominance")]
+    if not all(type(x) in (float, int) and -1 <= x <= 1 for x in delta):
+        return 0.0
+    intensity = _unit_interval(value.get("intensity"), math.hypot(*delta) / math.sqrt(3))
+    return intensity * _unit_interval(value.get("cause_confidence"), 1.0)
 
 
 def _normalize_trace(row: Mapping[str, Any]) -> _Trace:
@@ -319,6 +337,11 @@ def _normalize_trace(row: Mapping[str, Any]) -> _Trace:
         residue_ordinal=residue_ordinal,
         source_coordinate_invalid=seq_invalid or ordinal_invalid,
         affect_hash=_canonical_value_hash(row.get("residue_affect") or {}),
+        confidence=(
+            1.0 if row.get("residue_confidence") is None
+            else _unit_interval(row["residue_confidence"], 0.0)
+        ),
+        affect_intensity=_affect_intensity(row.get("residue_affect")),
         classification=classification,
         unfenced_validated=claims_validation and not validated,
         causal_node_hash=node_hash,
@@ -911,6 +934,7 @@ def build_causal_carrier(
             "covered_node_count": 0,
             "carrier_text": "",
             "supports": [],
+            "continuation": will.unavailable(),
             "technical_strength": 0.0,
             "coherence": None,
             "diagnostics": {
@@ -1072,7 +1096,12 @@ def build_causal_carrier(
     projection_available = bool(
         root_count and rendered_count == root_count and carrier_text
     )
+    fidelity = _text_fidelity(root_supports, excerpt_limit)
+    continuation = will.unavailable(withheld=bool(traces))
+    if status == "ready" and projection_available and fidelity["root_text_status"] != "collision":
+        continuation = will.extrapolate(frontier)
     return {
+        "continuation": continuation,
         "projection_status": status,
         "projection_available": projection_available,
         "coverage_hash": coverage_hash,
@@ -1126,7 +1155,7 @@ def build_causal_carrier(
             "root_coverage_complete": root_coverage_complete,
             "selected_support_count": len(supports),
             "rendered_root_count": rendered_count,
-            **_text_fidelity(root_supports, excerpt_limit),
+            **fidelity,
             "active_edge_count": len(edge_list),
             "validated_active_edge_count": len(active_edges),
             "edge_integrity_error_count": edge_integrity_error_count,

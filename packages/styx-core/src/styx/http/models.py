@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from styx.engine.will import Continuation
 from styx.storage.cognition import validate_journal_json
 
 
@@ -388,6 +389,7 @@ class CognitionObserveResponse(BaseModel):
 
 
 class CognitionWillProjection(BaseModel):
+    continuation: Continuation | None = None
     formed: bool
     technical_projection: Literal[True] = True
     line_version: int = Field(ge=0)

@@ -59,6 +59,7 @@ daemon по HTTP. Один daemon обслуживает несколько `age
 | Сохранение следов и реконструкция | cognition envelope + `StyxComposer` | рабочая Locus-style архитектура |
 | Вклад всей валидированной live-линии | versioned, query-independent causal carrier в `will_projection` | инженерная проекция; не доказательство воли/сознания |
 | Дневник, внешнее свидетельство и субъектный след не смешиваются | memory domains, `line_eligible`, selective gatekeeper | граница данных Styx |
+| [Направление продолжения линии](docs/WILL.md) | `will_projection.continuation` | две возможные следующие точки, сила и скорость изменения без вызова модели |
 | Причинная эмоциональная динамика влияет до языка | event/state journal, recall resonance, bounded cognitive posture | реализация общей динамики траектории из раздела [«Эмоциональная сторона существования»][silicon-affect] |
 | Переосмысление сохраняет audit-историю | immutable transform node + versioned causal edges | reduction policy Styx |
 | Редукция и глубина хранения | causal consolidation/forgetting, tombstones, active/hot/long tiers | engineering policy Styx |
@@ -474,8 +475,9 @@ Ollama и OpenAI-совместимые API доступны как опции.
 
 ## Статус
 
-В релиз [`v1.0.29`](https://github.com/colibri11/styx/releases/tag/v1.0.29)
-входят `styx-core 1.13.1`, `styx-hermes 1.11.1` и плагин OpenClaw `0.9.0`.
+В релиз [`v1.0.30`](https://github.com/colibri11/styx/releases/tag/v1.0.30)
+входят `styx-core 1.14.0`, `styx-hermes 1.11.2` и плагин OpenClaw `0.9.1`.
+Styx вычисляет [вектор воли](docs/WILL.md) по причинной истории агента и оценивает две возможные следующие точки без вызова модели.
 При ошибке формата Styx сохраняет воспоминание и может [повторить оценку важности во сне](docs/SLEEP.md#повтор-оценки-важности).
 История версий пакетов доступна в [журнале изменений](CHANGELOG.md).
 

@@ -75,13 +75,28 @@ def _resolve(cur, agent, name, kind):
     return row["id"]
 
 
-def _index(cur, agent, mid, text, role, hints):
+def _index(cur, agent, mid, text, role, hints, *, source_ids=()):
     cur.execute(
         "INSERT INTO world_indexed(agent_id,memory_id) VALUES (%s,%s) ON CONFLICT DO NOTHING", (agent, mid)
     )
     if not cur.rowcount or hints == []:
         return
     found = hints_for(text, role, hints)
+    if source_ids:
+        # @self is not a literal name. A rewrite of personal evidence keeps
+        # its subject, never the old ability, obligation or attribution.
+        cur.execute(
+            """SELECT count(*) AS personal FROM world_evidence e JOIN world_objects o
+            ON (o.agent_id,o.id)=(e.agent_id,e.object_id)
+            WHERE e.agent_id=%s AND e.memory_id=ANY(%s) AND o.kind='self'""",
+            (agent, list(source_ids)),
+        )
+        personal = cur.fetchone()["personal"]
+        if personal and (
+            personal == len(source_ids) or re.search(r"(?i)\b(?:я|мне|меня|i|my)\b", text)
+        ):
+            found.insert(0, Hint(name="@self", kind="self", aspect="change", origin="unknown"))
+            found = found[:4]
     if len(found) < 4 and (not hints or not found):
         # Reuse only unambiguous literal names, never a session pronoun.
         known, _ = _match(cur, agent, text, special=False)
@@ -90,7 +105,12 @@ def _index(cur, agent, mid, text, role, hints):
                 break
             if not any(name_key(h.name) in row["names"] for h in found):
                 found.append(
-                    Hint(name=row["label"], kind=row["kind"], aspect="experience", origin="unknown")
+                    Hint(
+                        name=row["label"],
+                        kind=row["kind"],
+                        aspect="change" if source_ids else "experience",
+                        origin="unknown",
+                    )
                 )
     for hint in found:
         oid = _resolve(cur, agent, hint.name, hint.kind)
@@ -102,10 +122,10 @@ def _index(cur, agent, mid, text, role, hints):
             )
 
 
-def index_trace(conn, agent, mid, text, role=None, hints=None):
+def index_trace(conn, agent, mid, text, role=None, hints=None, *, source_ids=()):
     with conn.cursor(row_factory=dict_row) as cur:
         _lock(cur, agent)
-        _index(cur, agent, mid, text, role, hints)
+        _index(cur, agent, mid, text, role, hints, source_ids=source_ids)
 
 
 def backfill(conn, agent, limit=BACKFILL_BATCH):
@@ -273,6 +293,62 @@ def _excerpt(text, terms, limit):
     return text[:limit]
 
 
+def _evidence(cur, agent, oid, qvec):
+    # Follow only recorded replacements for this subject. An unrelated update
+    # (or a second promise) cannot settle an earlier one. Retired rows supply
+    # routing coordinates only, never content, labels or embeddings to the model.
+    cur.execute(
+        f"""WITH RECURSIVE subject AS (
+            SELECT m.id,m.seq,m.superseded_by,m.line_status,m.residue_evidence,
+                   e.aspect,e.origin,({_LIVE}) AS live
+            FROM world_evidence e JOIN memories m ON (m.agent_id,m.id)=(e.agent_id,e.memory_id)
+            WHERE e.agent_id=%(agent)s AND e.object_id=%(oid)s
+              AND m.line_status IN ('active','superseded')
+        ), replacements AS (
+            SELECT id::text AS previous,superseded_by AS successor FROM subject
+            WHERE line_status='superseded' AND superseded_by IS NOT NULL
+            UNION ALL
+            SELECT ref->>'memory_id',s.id FROM subject s
+            CROSS JOIN LATERAL jsonb_array_elements(s.residue_evidence) ref
+            WHERE s.residue_evidence @> '[{{"source":"trace"}}]'
+              AND ref->>'source'='trace' AND ref->>'use' IN ('revised','rejected')
+        ), promises(id) AS (
+            SELECT id FROM subject WHERE aspect='obligation'
+            UNION
+            SELECT r.successor FROM promises p JOIN replacements r ON r.previous=p.id::text
+        ), current_evidence AS (
+            SELECT s.id,s.seq,s.aspect,s.origin,p.id IS NOT NULL AS commitment
+            FROM subject s LEFT JOIN promises p ON s.id=p.id
+            WHERE s.live AND (p.id IS NULL OR NOT EXISTS (
+                SELECT FROM replacements r WHERE r.previous=s.id::text))
+        ), candidates AS (
+            (SELECT * FROM current_evidence ORDER BY seq DESC LIMIT 32)
+            UNION
+            (SELECT * FROM current_evidence WHERE commitment
+             ORDER BY (aspect='obligation') DESC,seq DESC LIMIT 1)
+        )
+        SELECT c.*,m.content,m.role,m.kind,m.created_at,m.residue_confidence,
+               coalesce(1-(m.embedding <=> %(vector)s::vector),0) AS score
+        FROM candidates c JOIN memories m ON m.agent_id=%(agent)s AND m.id=c.id
+        ORDER BY c.seq DESC""",
+        {"agent": agent, "oid": oid, "vector": qvec},
+    )
+    rows = cur.fetchall()
+    ranked = sorted(rows, key=lambda r: float(r["score"]), reverse=True)
+    priority = next((r for r in rows if r["aspect"] == "obligation"), None)
+    if not priority:
+        priority = next(
+            (r for r in rows if r["commitment"] or r["aspect"] in {"conflict", "expectation"}), None
+        )
+    chosen = []
+    for row in [*rows[:1], priority, *ranked]:
+        if row and row not in chosen:
+            chosen.append(row)
+            if len(chosen) == 3:
+                break
+    return chosen
+
+
 def reconstruct(conn, agent, session, query, *, vector=None):
     """Return a situational view, eligible traces and private focus coordinates."""
     with conn.cursor(row_factory=dict_row) as cur:
@@ -286,23 +362,7 @@ def reconstruct(conn, agent, session, query, *, vector=None):
         qvec = "[" + ",".join(map(str, vector)) + "]" if vector else None
         for obj in selected:
             oid = obj["id"]
-            cur.execute(
-                f"""SELECT m.id,m.content,m.role,m.kind,m.created_at,m.residue_confidence,
-                e.aspect,e.origin,m.seq,coalesce(1-(m.embedding <=> %s::vector),0) AS score
-                FROM world_evidence e JOIN memories m ON (m.agent_id,m.id)=(e.agent_id,e.memory_id)
-                WHERE e.agent_id=%s AND e.object_id=%s AND {_LIVE}
-                ORDER BY m.seq DESC LIMIT 32""",
-                (qvec, agent, oid),
-            )
-            recent = cur.fetchall()
-            # Preserve a recent change or counterexample alongside matching evidence.
-            ranked = sorted(recent, key=lambda r: float(r["score"]), reverse=True)
-            # A dispute or unfinished obligation can outlive several routine updates.
-            unresolved = [r for r in recent if r["aspect"] in {"conflict", "obligation", "expectation"}]
-            chosen = []
-            for row in [*recent[:1], *ranked[:1], *unresolved[:1], *ranked]:
-                if row not in chosen and len(chosen) < 3:
-                    chosen.append(row)
+            chosen = _evidence(cur, agent, oid, qvec)
             links = []
             subject_terms = (
                 set(name_key(obj["label"]).split()) if obj["kind"] not in SPECIAL else note_terms(query)
@@ -362,7 +422,15 @@ def reconstruct(conn, agent, session, query, *, vector=None):
                 }
             )
             focus.append(oid if obj["kind"] != "notes" else None)
-        return objects, list(traces.values()), focus
+        # Interleave subjects so a tight shared budget does not drop a later
+        # object's strongest evidence before an earlier object's third link.
+        ordered = {}
+        for rank in range(3):
+            for obj in objects:
+                if rank < len(obj["links"]):
+                    mid = obj["links"][rank]["memory_id"]
+                    ordered[mid] = traces[mid]
+        return objects, list(ordered.values()), focus
 
 
 def checkpoint(conn, agent, session, query):

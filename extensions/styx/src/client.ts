@@ -228,11 +228,27 @@ export type SyncTurnResponse = {
   recall_event_ids: string[];
 };
 
+/** Coordinates refer to one-based semantic_roots rows in the same carrier. */
+export type WillContinuation = {
+  status: "insufficient" | "withheld" | "directed" | "sustained" | "competing";
+  basis: "semantic_roots_1_based";
+  tension_roots: number[];
+  branches: Array<{
+    basis: "line" | "recent" | "sustained";
+    points: number;
+    strength: number;
+    speed: number;
+    omitted: number;
+    coordinates: Array<{ root: number; now: number; velocity: number; next: number; then: number }>;
+  }>;
+};
+
 export type CognitionPreturnResponse = {
   messages: Array<Record<string, unknown>>;
   line_version: number;
   snapshot_token: string;
   will_projection: {
+    continuation?: WillContinuation | null;
     formed: boolean;
     technical_projection: true;
     line_version: number;

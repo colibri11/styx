@@ -3481,6 +3481,19 @@ class StyxMemoryCore:
                 self._conn.commit()
                 return result
 
+    def cognition_will(self) -> dict[str, Any]:
+        """Inspect the retained line without entering a turn or invoking a model."""
+        from styx.storage.cognition import ensure_will_projection, lock_agent_line
+
+        with self._write_lock:
+            if self._conn is None:
+                raise RuntimeError("provider shut down during cognition_will")
+            with self._guarded_write("cognition_will"):
+                lock_agent_line(self._conn, self._agent_id)
+                projection = ensure_will_projection(self._conn, self._agent_id)
+                self._conn.commit()
+                return {key: value for key, value in projection.items() if key != "embedding"}
+
     def cognition_preturn(
         self,
         *,
@@ -3698,8 +3711,10 @@ class StyxMemoryCore:
                     self._conn, self._agent_id, target_session, effective_query, vector=query_vector,
                 )
                 if relevant:
-                    by_id = {}
-                    for trace in [*relevant, *traces]:
+                    # Reserve one slot for the best semantic hit. On overlap
+                    # keep the object excerpt, which can contain a late name.
+                    by_id = {t["memory_id"]: t for t in [*traces[:1], *relevant]}
+                    for trace in traces[1:]:
                         by_id.setdefault(trace["memory_id"], trace)
                     limit = self._config.cognition_recall_limit if self._config else 8
                     traces = list(by_id.values())[:min(max(1, limit), MAX_TRACES)]
@@ -3819,6 +3834,7 @@ class StyxMemoryCore:
                 public_will["diagnostics"] = {
                     **will.get("diagnostics", {}),
                     "carrier_in_prompt": bool(delivered["carrier_text"]),
+                    "continuation_in_prompt": "possible_continuation" in shown,
                     "carrier_unavailable_reason": delivered.get("carrier_unavailable_reason"),
                 }
                 response = {

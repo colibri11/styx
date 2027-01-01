@@ -18,8 +18,9 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from styx.engine import will as volition
 
-WILL_COMPUTATION_VERSION = "causal_carrier_v1"
+WILL_COMPUTATION_VERSION = volition.VERSION
 MAX_SUPPORTS = 8
 MAX_PENDING = 16
 MAX_PRESENTED_PENDING = 4
@@ -301,9 +302,11 @@ def ensure_will_projection(
                 (agent_id, version),
             )
             cached = cur.fetchone()
-            # Rebuild pre-diagnostic projections once, keeping frozen snapshots intact.
-            if cached is not None and "root_text_status" in (
-                (cached["carrier_payload"] or {}).get("diagnostics") or {}
+            # Upgrade the derived cache once. Frozen snapshots keep their original payload.
+            if (
+                cached is not None and cached["computation_version"] == WILL_COMPUTATION_VERSION
+                and "continuation" in (cached["carrier_payload"] or {})
+                and "root_text_status" in (cached["carrier_payload"].get("diagnostics") or {})
             ):
                 payload = dict(cached["carrier_payload"] or {})
                 base_status = str(
@@ -345,6 +348,8 @@ def ensure_will_projection(
                     "carrier_version": cached["carrier_version"],
                     "pending_reduction_count": pending_count,
                     "reduction_failure_count": failure_count,
+                    "continuation": payload["continuation"] if effective_status == base_status
+                    else volition.unavailable(withheld=True),
                     "technical_strength": float(payload.get("technical_strength", 0.0)),
                     "coherence": payload.get("coherence"),
                     "diagnostics": payload.get("diagnostics", {}),
@@ -361,7 +366,7 @@ def ensure_will_projection(
         cur.execute(
             "SELECT id,seq,role,kind,content,embedding,created_at,updated_at,"
             " line_provenance,cognitive_act_id,residue_ordinal,residue_causal_role,"
-            " residue_predecessors,residue_line_root_hash,residue_affect,"
+            " residue_predecessors,residue_line_root_hash,residue_affect,residue_confidence,"
             " causal_node_hash,causal_node_kind,line_status "
             "FROM memories WHERE agent_id=%s "
             "  AND memory_domain='subjective_trace' AND line_eligible=true "
@@ -431,6 +436,7 @@ def ensure_will_projection(
         )
         carrier_payload = {
             "base_projection_status": base_status,
+            "continuation": carrier["continuation"],
             "technical_strength": carrier["technical_strength"],
             "coherence": carrier["coherence"],
             "root_coverage_hash": carrier["root_coverage_hash"],
@@ -498,6 +504,8 @@ def ensure_will_projection(
         "coverage_count": carrier["coverage_count"],
         "coverage_hash": carrier["coverage_hash"],
         "carrier_text": carrier["carrier_text"],
+        "continuation": carrier["continuation"] if effective_status == base_status
+        else volition.unavailable(withheld=True),
         "carrier_version": carrier_version,
         "pending_reduction_count": pending_count,
         "reduction_failure_count": failure_count,
@@ -1316,6 +1324,23 @@ def build_system_prompt_addition(
     def _render(value: dict[str, Any]) -> str:
         return opening + _encoded(value) + closing
 
+    def with_continuation(value: dict[str, Any], rendered: str) -> str:
+        # Add hypotheses only in spare space. Never displace evidence, posture
+        # or a world object, and never separate coordinates from their basis.
+        proposal = will.get("continuation")
+        if not (
+            projection["formed"] and carrier_available
+            and isinstance(proposal, dict) and proposal.get("branches")
+        ):
+            return rendered
+        try:
+            checked = volition.Continuation.model_validate(proposal)
+            checked.check_visible(root_count)
+        except ValueError:
+            return rendered
+        enriched = _render({**value, "possible_continuation": checked.model_dump()})
+        return enriched if len(enriched) <= max_chars else rendered
+
     if world_context:
         from styx.engine.world import fit_world
 
@@ -1326,15 +1351,14 @@ def build_system_prompt_addition(
             fitted = fit_world(world_context, selected)
             if not fitted:
                 continue
-            enriched = _render({
-                **payload, "world_context": fitted, "reconstructed_subjective_traces": selected,
-            })
-            if len(enriched) <= max_chars:
-                return enriched
+            enriched = {**payload, "world_context": fitted, "reconstructed_subjective_traces": selected}
+            rendered = _render(enriched)
+            if len(rendered) <= max_chars:
+                return with_continuation(enriched, rendered)
 
     prompt = _render(payload)
     if len(prompt) <= max_chars:
-        return prompt
+        return with_continuation(payload, prompt)
 
     # Fill the remaining budget in rank order alongside the complete carrier,
     # posture, and leased observations. Size the final JSON, including escapes.
@@ -1349,7 +1373,7 @@ def build_system_prompt_addition(
                 continue
             fitted_traces.append(trace)
             remaining -= size
-        return _render(payload) if fitted_traces else prompt
+        return with_continuation(payload, _render(payload) if fitted_traces else prompt)
 
     payload["cognitive_posture"] = {}
     payload["details_omitted"] = True

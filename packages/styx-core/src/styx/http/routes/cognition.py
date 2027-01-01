@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from styx import sleep
@@ -22,6 +22,7 @@ from styx.http.models import (
     CognitionReadyResolveResponse,
     CognitionReadySignalRequest,
     CognitionReadySignalResponse,
+    CognitionWillProjection,
 )
 from styx.providers.memory import _coerce_session_id
 from styx.storage.cognition import (
@@ -62,6 +63,19 @@ def observe(req: CognitionObserveRequest) -> CognitionObserveResponse:
             headers={"Retry-After": str(retry_after_s)},
         ) from exc
     return CognitionObserveResponse.model_validate(result)
+
+
+@router.get(
+    "/cognition/will",
+    response_model=CognitionWillProjection,
+    dependencies=[Depends(require_auth)],
+)
+def inspect_will(
+    response: Response, agent_id: str = Query(min_length=1, max_length=256),
+) -> CognitionWillProjection:
+    """Compute the current agent's projection without a preturn, wake-up or inference."""
+    response.headers["Cache-Control"] = "no-store"
+    return CognitionWillProjection.model_validate(registry.get(agent_id).core.cognition_will())
 
 
 @router.post(
