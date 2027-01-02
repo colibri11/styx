@@ -3830,6 +3830,11 @@ class StyxMemoryCore:
                     prompt_max_chars=prompt_max_chars,
                     world_context=objects,
                 )
+                default_format = self._config.cognition_memory_format if self._config else "full"
+                if (extra or {}).get("memory_format", default_format) == "brief_v1":
+                    from styx.engine.brief import compact_prompt
+
+                    prompt = compact_prompt(prompt)
                 shown = json.loads(prompt.split("\n", 2)[1])
                 if need is not None:
                     if "resume_intent" in shown["cognitive_posture"].get("internal_needs", {}).get("sleep", {}):
@@ -3849,7 +3854,7 @@ class StyxMemoryCore:
                 delivered = shown["technical_projection"]
                 public_will["diagnostics"] = {
                     **will.get("diagnostics", {}),
-                    "carrier_in_prompt": bool(delivered["carrier_text"]),
+                    "carrier_in_prompt": bool(delivered.get("carrier_text") or shown.get("semantic_roots")),
                     "experience_in_prompt": "experience_context" in shown,
                     "continuation_in_prompt": "possible_continuation" in shown,
                     "continuation_prompt_reason": (

@@ -45,7 +45,7 @@ MAX_SNAPSHOT_CARRIER = 6000
 MAX_SNAPSHOT_TRACES = 8
 TRACE_USES = (
     "confirmed", "revised", "rejected", "restored_reason", "conflict",
-    "maintained", "derived", "retold", "exception",
+    "maintained", "derived", "retold", "exception", "same_event",
 )
 MAX_SNAPSHOT_PRESENTED = 4
 MAX_PARENT_CHAIN_DEPTH = 128
@@ -574,6 +574,14 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
         ) from exc
     if not isinstance(raw, dict):
         raise ActReductionConflict("frozen continuity envelope must be an object")
+    brief = "memory_format" in raw
+    if brief:
+        from styx.engine.brief import expand
+
+        try:
+            raw = expand(raw)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ActReductionConflict("invalid brief context") from exc
     details_omitted = "details_omitted" in raw
     raw_keys = set(raw)
     raw_keys.discard("world_context")
@@ -613,7 +621,7 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
     if technical_keys == _PROMPT_TECHNICAL_FULL_KEYS:
         technical_shape = "full"
     elif (
-        details_omitted
+        (details_omitted or brief)
         and technical_keys == _PROMPT_TECHNICAL_COMPACT_KEYS
     ):
         technical_shape = "compact"
@@ -887,7 +895,7 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
     if "experience_context" in raw:
         from styx.engine.inertia import Experience
 
-        if (details_omitted or prompt_shape != "observations" or technical_shape != "full"
+        if (details_omitted or prompt_shape != "observations" or (technical_shape != "full" and not brief)
                 or not technical["formed"] or projection_status != "ready" or not projection_available):
             raise ActReductionConflict("invalid experience envelope")
         try:
@@ -901,7 +909,7 @@ def _model_visible_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
 
         # This hypothesis was visible, but is never evidence for new memories.
         if (
-            details_omitted or prompt_shape != "observations" or technical_shape != "full"
+            details_omitted or prompt_shape != "observations" or (technical_shape != "full" and not brief)
             or not technical["formed"] or projection_status != "ready" or not projection_available
         ):
             raise ActReductionConflict("invalid continuation envelope")
@@ -1673,6 +1681,36 @@ def visible_trace_ids(snapshot: Mapping[str, Any] | None) -> frozenset[str]:
     return frozenset(ids)
 
 
+def validate_report_links(role: str, refs: list[dict[str, Any]]) -> None:
+    uses = [r["use"] for r in refs if r["source"] == "trace"]
+    if "same_event" in uses and (
+        role != "updated_belief" or len(uses) < 2 or set(uses) != {"same_event"}
+    ):
+        raise ActReductionValidationError("same_event needs two or more reports and no other use")
+
+
+def _reported_speaker(name, refs, evidence):
+    """Attribution must be grounded in the cited external input, not model prose."""
+    from styx.engine.world import contains
+
+    for ref in refs:
+        if ref["source"] == "action":
+            for action in evidence["actions"]:
+                if (action["ordinal"] == ref["ordinal"] and action["kind"] in {"result", "error"}
+                        and contains(action.get("content") or "", name)):
+                    return True
+        elif ref["source"] == "observation":
+            for row in evidence["presented_observations"]:
+                if (row["observation_id"] == ref["observation_id"]
+                        and contains(row.get("content") or "", name)):
+                    return True
+        elif ref["source"] == "channel_output" and ref["key"] == "user_message":
+            message = evidence["channel_output"].get("user_message")
+            if isinstance(message, str) and contains(message, name):
+                return True
+    return False
+
+
 def validate_trace_ref(raw: dict[str, Any], ids: frozenset[str]) -> dict[str, str]:
     if (set(raw) != {"source", "memory_id", "use"} or raw.get("source") != "trace"
             or not isinstance(raw.get("use"), str) or raw["use"] not in TRACE_USES):
@@ -1840,6 +1878,7 @@ def _normalise_residues(
                 f"residue evidence_refs must contain 1..{MAX_EVIDENCE_REFS} items"
             )
         safe_refs = [_normalise_evidence_ref(item, evidence) for item in refs]
+        validate_report_links(causal_role, safe_refs)
         if all(ref["source"] == "trace" for ref in safe_refs):
             raise ActReductionValidationError("trace use requires evidence from the current act")
         # Exact duplicates add no provenance and make result hashing ambiguous.
@@ -1855,6 +1894,12 @@ def _normalise_residues(
                 raise ActReductionValidationError("invalid world references") from exc
             if len(world) > 4:
                 raise ActReductionValidationError("too many world references")
+            world = [
+                hint for hint in world
+                if hint["aspect"] != "source" or (
+                    hint["kind"] != "self" and _reported_speaker(hint["name"], safe_refs, evidence)
+                )
+            ]
         normalised.append({
             **({"world": world} if "world" in raw else {}),
             "kind": kind,

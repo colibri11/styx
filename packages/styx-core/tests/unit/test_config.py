@@ -135,3 +135,16 @@ def test_load_reads_and_bounds_causal_forgetting_policy(
     assert cfg.causal_forgetting_min_idle_days == 14
     assert cfg.causal_forgetting_relevance_ceiling == 1.0
     assert cfg.causal_forgetting_max_batch == 16
+
+
+def test_memory_format_defaults_and_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("STYX_DATABASE_URL", "postgresql://localhost/test")
+    monkeypatch.delenv("STYX_COGNITION_MEMORY_FORMAT", raising=False)
+    assert config.load(tmp_path).cognition_memory_format == "full"
+    (tmp_path / "styx.json").write_text('{"cognition_memory_format":"brief_v1"}')
+    assert config.load(tmp_path).cognition_memory_format == "brief_v1"
+    monkeypatch.setenv("STYX_COGNITION_MEMORY_FORMAT", "full")
+    assert config.load(tmp_path).cognition_memory_format == "full"
+    monkeypatch.setenv("STYX_COGNITION_MEMORY_FORMAT", "unknown")
+    with pytest.raises(ValueError, match="cognition_memory_format"):
+        config.load(tmp_path)

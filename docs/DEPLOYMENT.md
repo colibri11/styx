@@ -13,13 +13,23 @@
 
 ## 0. Breaking changes при апгрейде
 
+<a id="will-sources"></a>
+
+### v1.0.34 — источники свидетельств и уверенность
+
+В этом выпуске используются `styx-core 1.17.0`, `styx-hermes 1.11.6` и расширение OpenClaw `0.9.4`. При переходе с v1.0.33 нужна миграция схемы с `0018` на `0019`.
+
+Перед запуском нового worker приостановите запись, сохраните резервную копию и выполните `styx migrate`. Миграция `0019_world_source.sql` расширяет допустимые значения аспекта в `world_evidence`. Проверка ограничения требует блокировки таблицы. История и прежние снимки сохраняются. Обновите daemon и worker вместе. Первое чтение перестроит производный кэш. Настройки моделей и сна сохраняются. Для отката учитывайте, что прежнее ядро не читает новые значения `source` и `same_event`. После записи таких данных потребуется совместимая версия либо восстановление резервной копии.
+
+Для текущих исходников используйте [Hermes Agent v1.1.3](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.3) (`2973acab88a1`). При явном переопределении `HERMES_IMAGE` проверьте также локальный файл окружения. Новый отчёт Hermes о предварительном поиске может показывать `no_match` для Styx при успешной передаче контекста через `pre_llm_call`.
+
 <a id="will-inertia"></a>
 
 ### v1.0.33 — влияние проверенных решений на волю
 
 1. При переходе с v1.0.32 сохраните схему `0018`, модели, расписание сна и историю. Для более ранних версий сначала выполните применимые шаги ниже, включая `styx migrate`.
 2. Обновите daemon и worker до `styx-core 1.16.0`, соответствующий адаптер до `styx-hermes 1.11.5` или плагина OpenClaw `0.9.3`. Перезапустите обновлённые компоненты вместе. Старый worker не распознаёт новые виды связей и снимки с `experience_context`.
-3. Проверьте `/healthz` и [проекцию воли](WILL.md#как-получить-метрику). Для готовой линии ожидаются `causal_carrier_v4` и `causal_continuation_v3`. При первом чтении ядро обновит производный кэш. Поле `inertia` может отсутствовать до появления опыта с проверяемым исходом и явного конфликта.
+3. Проверьте `/healthz` и [проекцию воли](WILL.md#как-получить-метрику). Для готовой линии ожидаются `causal_carrier_v4` и `causal_continuation_v4`. При первом чтении ядро обновит производный кэш. Поле `inertia` может отсутствовать до появления опыта с проверяемым исходом и явного конфликта.
 4. Перед откатом завершите ходы и редукции со снимками v3. Верните предыдущие версии компонентов вместе. Старое ядро не учитывает новые связи при расчёте направления.
 
 <a id="will-recovery"></a>
@@ -377,7 +387,7 @@ Hermes-профиль) когда-либо выставлялись любые �
 
 | Компонент | Версия | Зачем |
 |---|---|---|
-| Hermes Agent | точный tag `v1.1.2` | Проверенный canonical cognition host-контракт |
+| Hermes Agent | точный tag `v1.1.3` | Проверенный canonical cognition host-контракт |
 | PostgreSQL | 18+ с расширением `pgvector` | Long-tier memories + working_set persistence |
 | styx-core[local] | из lock-файла | Встроенная EmbeddingGemma, 768 координат |
 | Python | 3.11+ | Для `styx-core` daemon (минимальный slim Python) |
@@ -395,15 +405,15 @@ CREATE EXTENSION IF NOT EXISTS vector;
 ### 2.1. Hermes Agent
 
 Для canonical `/cognition/{preturn,commit}` deployment установите точно Hermes
-Agent tag `v1.1.2`. Docker-путь ниже пинит официальный
-образ `nousresearch/hermes-agent:v1.1.2`; host-install должен быть закреплён
+Agent tag `v1.1.3`. Docker-путь ниже пинит официальный
+образ `nousresearch/hermes-agent:v1.1.3`; host-install должен быть закреплён
 на том же релизе, а не следовать `main` или непинованному installer channel.
 
 Upstream installer поддерживает pin через `--branch`; до attach Styx проверьте
 его canonical version output:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh \
-  | bash -s -- --branch v1.1.2
+  | bash -s -- --branch v1.1.3
 hermes --version
 # Сверьте release tag и image/source revision: см. pins ниже.
 ```
@@ -487,7 +497,7 @@ hooks:
 отдельно к выводу каждого хука профиля, поэтому увеличение затронет также
 другие хуки этого профиля. Оставьте механизм ограничения включённым.
 
-В Hermes v1.1.2 лимит по умолчанию зависит от окна модели. Вне активной
+В Hermes v1.1.3 лимит по умолчанию зависит от окна модели. Вне активной
 сессии Styx использует безопасный минимум 8 000 символов. Явный лимит
 профиля имеет приоритет. Верхняя граница Styx остаётся 16 000 символов. Начиная со Styx
 `v1.0.19` адаптер `1.8.1` и ядро `1.7.2` согласуют этот лимит при сборке
@@ -815,7 +825,7 @@ curl -s http://127.0.0.1:8788/openapi.json | jq '.paths | keys'
 curl -fsS http://127.0.0.1:8788/openapi.json | jq -e \
   '.paths["/cognition/preturn"] and .paths["/cognition/commit"]'
 
-# Из Hermes-process (one-shot turn; актуальный проверенный host — v1.1.2,
+# Из Hermes-process (one-shot turn; актуальный проверенный host — v1.1.3,
 # subcommand — chat, не ask)
 hermes chat -q "Привет"  # в логах: "StyxMemoryProvider initialized" + "Styx pre_llm_call hook зарегистрирован"
 ```
@@ -957,7 +967,7 @@ docker compose -f docker/docker-compose.test.yml --env-file .env up -d --build
 для Hermes и воспроизводимые host pins. Canonical defaults:
 
 ```dotenv
-HERMES_IMAGE=nousresearch/hermes-agent:v1.1.2
+HERMES_IMAGE=nousresearch/hermes-agent:v1.1.3
 OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.12.23
 ```
 
@@ -989,11 +999,11 @@ gateway run`. Поэтому:
   в secret/environment scope профиля или `daemon_url` в его `styx.json`.
   Legacy `STYX_DATABASE_URL`/`database_url` также остаётся маркером настройки;
   сам адаптер работает по HTTP и не требует DSN базы в каждом профиле.
-- **`HERMES_IMAGE` — exact `nousresearch/hermes-agent:v1.1.2`** для
+- **`HERMES_IMAGE` — exact `nousresearch/hermes-agent:v1.1.3`** для
   canonical contract; override обязан оставаться s6-overlay образом и является
   отдельным compat lane (нужно для маршрутизации gateway-CMD через
   `main-wrapper.sh`).
 - **Production Compose обязан задать `command: ["gateway","run"]`**:
-  официальный образ v1.1.2 не задаёт Docker CMD. В test-стеке команда —
+  официальный образ v1.1.3 не задаёт Docker CMD. В test-стеке команда —
   `["sleep","infinity"]` (контейнер живёт для
   `docker compose exec ... pytest` / `docker exec ... styx-hermes-setup`).

@@ -230,11 +230,11 @@ export type SyncTurnResponse = {
 
 /** Coordinates refer to one-based semantic_roots rows in the same carrier. */
 export type WillContinuation = {
-  status: "insufficient" | "withheld" | "directed" | "sustained" | "competing";
+  status: "insufficient" | "withheld" | "directed" | "sustained" | "undirected" | "competing";
   basis: "semantic_roots_1_based";
   tension_roots: number[];
   branches: Array<{
-    basis: "line" | "recent" | "sustained";
+    basis: "line" | "recent" | "sustained" | "undirected";
     points: number;
     strength: number;
     speed: number;

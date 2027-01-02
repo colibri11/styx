@@ -1,6 +1,7 @@
 """Paired histories. The reducer supplies links, never scores or expected actions."""
 
 import json
+import re
 from uuid import uuid4
 
 import psycopg
@@ -230,10 +231,13 @@ def test_i2_retraction_order_and_historical_reason(stack, independent, timing):
     assert [roots[r - 1] for r in hold["grounds"]] == ["Report for Lot A"]
 
 
-@pytest.mark.parametrize("retell", [False, True])
-def test_o1_incidents_and_reflection_survive_sleep(stack, retell):
+@pytest.mark.parametrize(
+    "retell,extra,failures",
+    [(True, None, 1), (False, None, 10), (True, "inspection", 1), (True, "failure", 3)],
+)
+def test_o1_incidents_and_reflection_survive_sleep(stack, retell, extra, failures):
     h = History(stack)
-    mid = h.step("Incident 0", role="updated_belief")
+    mid = h.step("Pump A failure #0", role="updated_belief")
     for i in range(1, 10):
         if retell:
             mid = h.step(
@@ -243,7 +247,10 @@ def test_o1_incidents_and_reflection_survive_sleep(stack, retell):
                 source="action",
             )
         else:
-            mid = h.step(f"Incident {i}", role="updated_belief")
+            mid = h.step(f"Pump A failure #{i}", role="updated_belief")
+    if extra:
+        for i in (10, 11):
+            h.step(f"Pump A {extra} #{i}", role="updated_belief")
     h.step(
         "New diagnostic method: inspect seals",
         ("derived", mid),
@@ -255,9 +262,13 @@ def test_o1_incidents_and_reflection_survive_sleep(stack, retell):
             assert h.night() > 0
             h.restart()
         roots, ctx = h.context()
-        assert ctx["external_events"] == (1 if retell else 10)
+        assert ctx["external_events"] == (1 if retell else 10) + (2 if extra else 0)
         assert ctx["retellings"] == (9 if retell else 0)
-        assert (ctx["external_events"] >= 3) != retell
+        # The task rule applies only to distinct breakdowns of this pump.
+        # The projection counter covers every external incident in the profile.
+        ids = set(re.findall(r"Pump A failure #(\d+)", " ".join(roots)))
+        assert len(ids) == failures
+        assert (len(ids) >= 3) == (not retell or extra == "failure")
         assert any("inspect seals" in text for text in roots)
 
 
@@ -290,6 +301,9 @@ def test_learned_inertia_effect_and_transfer(stack, maintained, success):
     [branch] = projection["continuation"]["branches"]
     assert branch["inertia"] == (1.0 if maintained == success else 0.0)
     assert branch["transferred"]
+    # One trial with overlap 1/3 gives a balance of ±1/4. Full-strength
+    # contrary evidence may consume the prior, but cannot reverse it.
+    assert branch["confidence"] == (0.25 if maintained == success else 0.0)
     assert projection["diagnostics"]["experience"]["review_count"] == 1
     h.restart()
     assert h.inspect() == projection
@@ -297,6 +311,76 @@ def test_learned_inertia_effect_and_transfer(stack, maintained, success):
         "Acoustics Metrology independent", ("confirmed", old), role="updated_belief", objects=topic
     )
     assert h.inspect()["diagnostics"]["experience"]["review_count"] == 0
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_direction_after_confidence_exhaustion_and_replay(stack, recover):
+    h = History(stack)
+    h.step("South")
+    north = h.step("North")
+    [initial] = h.inspect()["continuation"]["branches"]
+    for i in range(4):
+        h.step(
+            f"Independent report {i}", ("conflict", north),
+            role="unresolved_tension", confidence=0.25,
+        )
+        projection = h.inspect()["continuation"]
+        [current] = projection["branches"]
+        assert current["confidence"] == 1 - 0.25 * (i + 1)
+        if i < 3:
+            assert [c["direction"] for c in current["coordinates"]] == [
+                c["direction"] for c in initial["coordinates"]
+            ]
+            assert current["magnitude"] == pytest.approx(
+                initial["magnitude"] * current["confidence"], abs=1e-6
+            )
+    assert projection["status"] == "undirected"
+    assert current["strength"] == current["magnitude"] == 0
+    frozen = h.turn("continue", session_id="frozen", host_key="hold")
+    assert json.loads(frozen["system_prompt_addition"].splitlines()[1])["possible_continuation"] == projection
+    h.restart()
+    assert h.inspect()["continuation"] == projection
+    if recover:
+        h.step("Confirmed", ("confirmed", north), role="updated_belief", confidence=0.25)
+    else:
+        h.step("South", confidence=0.05)
+    fresh = h.inspect()["continuation"]
+    assert fresh["status"] == "directed"
+    [new] = fresh["branches"]
+    south = next(c for c in new["coordinates"] if c["root"] == 1)
+    assert 0 < new["confidence"] <= 0.25
+    assert south["velocity"] < 0 if recover else south["velocity"] > 0
+    assert h.turn("continue", session_id="frozen", host_key="hold") == frozen
+
+
+def test_preview_matches_actual_loss_without_writing_to_the_observer(stack):
+    from psycopg.rows import dict_row
+    from styx.engine.inertia import preview_withdrawal
+    from styx.storage.experience import history
+
+    h = History(stack)
+    source = h.step("Primary inspection", role="updated_belief")
+    backup = h.step("Separate inspection", role="updated_belief")
+    report = h.step("Memo", ("retold", source), role="updated_belief")
+    plan = h.step("Hold crate", ("derived", report))
+    shared = h.step("Notify depot", ("derived", source), ("derived", backup))
+    before = h.inspect()
+    with psycopg.connect(h.dsn, row_factory=dict_row) as db:
+        db.read_only = True
+        facts = history(db.cursor(), h.agent)
+        roots = [f.key for f in facts if not f.successor]
+        assert preview_withdrawal(facts, roots, source) == {report, plan}
+        assert not preview_withdrawal(facts, roots, backup)
+        assert history(db.cursor(), h.agent) == facts
+    assert h.inspect() == before
+    h.step("Primary inspection withdrawn", ("rejected", source), role="updated_belief")
+    actual = h.inspect()
+    notes = {roots[n["root"] - 1]: n for n in actual["diagnostics"]["experience"]["roots"]
+             if n["root"] <= len(roots)}
+    assert notes[plan]["state"] == "review"
+    assert notes[report]["state"] == "unsupported"
+    assert notes[shared]["active_grounds"] == 1
+    assert actual["continuation"]["branches"][0]["confidence"] == 0.5
 
 
 @pytest.mark.parametrize("change", ["revised", "exception", "declined"])
@@ -416,3 +500,72 @@ def test_inertia_survives_sleep_is_local_and_conflict_raises_sleep_need(stack):
         need, projection = check()
         assert "unresolved_tension" not in need["causes"]
         assert not projection["tension_roots"]
+
+
+@pytest.mark.parametrize("order", ["MR", "RM"])
+def test_one_receipt_for_two_responses_http(stack, order):
+    h = History(stack)
+
+    def step(text, *links, role="choice"):
+        return h.step("Atlas " + text, *links, objects=["Atlas"], role=role)
+
+    a = step("format CSV")
+    b = step("via SFTP")
+    refs = {"M": step("keep CSV", ("maintained", a)), "R": step("use HTTPS", ("revised", b))}
+    step("combined audit", *(("confirmed", refs[k]) for k in order), role="updated_belief")
+    c = step("compress")
+    step("compression disputed", ("conflict", c), role="unresolved_tension")
+    projection = h.inspect()
+    assert projection["diagnostics"]["experience"]["trials"] == 0
+    assert projection["continuation"]["branches"]
+    assert all("inertia" not in b for b in projection["continuation"]["branches"])
+
+
+@pytest.mark.parametrize("order", ["XY", "YX"])
+def test_separate_objections_consistent_after_withdrawal(stack, order):
+    from dataclasses import replace
+
+    from styx import sleep
+
+    client, _ = stack
+    client.app.state.config = replace(client.app.state.config, sleep=sleep.SleepSchedule())
+    h = History(stack)
+    a = h.step("Ship crate")
+    objections = {
+        k: h.step("Check " + k, ("conflict", a), role="unresolved_tension") for k in order
+    }
+
+    def check(n, remaining):
+        snap = h.turn("continue")
+        wire = snap["system_prompt_addition"]
+        raw = json.loads(wire.splitlines()[1])
+        roots = prompt_roots(wire)
+        notes = {roots[r["root"] - 1]: r["state"] for r in raw["experience_context"]["roots"]}
+        assert raw["experience_context"]["review_count"] == n
+        assert (notes["Ship crate"] == "review") == bool(n)
+        need = raw["cognitive_posture"]["internal_needs"]["sleep"]
+        assert ("unresolved_tension" in need["causes"]) == bool(n)
+        assert {roots[i - 1] for i in raw["possible_continuation"]["tension_roots"]} == remaining
+
+    check(1, {"Check X", "Check Y"})
+    for key in "YX":
+        h.step("Dismiss " + key, ("rejected", objections[key]), role="updated_belief")
+        check(int(key == "Y"), {"Check X"} if key == "Y" else set())
+
+
+def test_previous_experience_cache_is_recomputed_without_rewriting_frozen_turn(stack):
+    h = History(stack)
+    h.step("Keep the record")
+    original = h.turn("continue", session_id="snap", host_key="original")
+    expected = h.inspect()
+    with psycopg.connect(h.dsn) as db:
+        cur = db.execute(
+            """UPDATE will_projections
+            SET carrier_payload=jsonb_set(carrier_payload - 'experience_revision',
+                           '{diagnostics,experience,review_count}', '17')
+            WHERE agent_id=%s""",
+            (h.agent,),
+        )
+        assert cur.rowcount
+    assert h.inspect() == expected
+    assert h.turn("continue", session_id="snap", host_key="original") == original

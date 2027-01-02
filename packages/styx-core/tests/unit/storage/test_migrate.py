@@ -95,6 +95,7 @@ def test_migration_applies_to_empty_db(clean_db: str) -> None:
             "0016_act_reduction_frontier.sql",
             "0017_world.sql",
             "0018_act_recovery.sql",
+            "0019_world_source.sql",
     ]
 
     with psycopg.connect(clean_db) as conn:
@@ -123,6 +124,7 @@ def test_migration_is_idempotent(clean_db: str) -> None:
             "0016_act_reduction_frontier.sql",
             "0017_world.sql",
             "0018_act_recovery.sql",
+            "0019_world_source.sql",
     ]
     assert second == []
 
@@ -147,7 +149,10 @@ def test_0016_widens_predecessors_without_changing_stored_outcomes(clean_db: str
         )
         before = conn.execute("SELECT * FROM cognitive_act_reductions").fetchall()
         conn.commit()
-        assert migrate.apply(conn, migrations) == ["0016_act_reduction_frontier.sql", "0017_world.sql", "0018_act_recovery.sql"]
+        assert migrate.apply(conn, migrations) == [
+            "0016_act_reduction_frontier.sql", "0017_world.sql",
+            "0018_act_recovery.sql", "0019_world_source.sql",
+        ]
         assert conn.execute("SELECT * FROM cognitive_act_reductions").fetchall() == before
         wide_frontier = [str(uuid.uuid4()) for _ in range(64)]
         conn.execute(

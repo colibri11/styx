@@ -155,7 +155,7 @@ def test_spill_budget_does_not_use_another_sessions_window(monkeypatch) -> None:
 
     from agent.hook_output_spill import get_spill_config
 
-    # Hermes 1.0.2 has a fixed default, 1.1.2 scales it by the live window.
+    # Current Hermes scales the default by the live window.
     fallback = 8_000 if "default_max_chars" in inspect.signature(get_spill_config).parameters else 10_000
     monkeypatch.setattr(config, "load_config", lambda: {})
     agent = SimpleNamespace(

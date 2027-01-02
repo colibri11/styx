@@ -33,6 +33,7 @@ from styx.storage.act_reduction import (
     mark_act_reduction_running,
     mark_act_reduction_terminal_failure,
     reduction_input_hash,
+    validate_report_links,
     validate_trace_ref,
     visible_trace_ids,
 )
@@ -115,7 +116,7 @@ SYSTEM_PROMPT = """Ты выполняешь техническую редукц
         {"source": "action", "ordinal": <integer>} |
         {"source": "observation", "observation_id": <observation_id>} |
         {"source": "trace", "memory_id": <trace_coordinates.memory_id>,
-         "use": "confirmed|revised|rejected|restored_reason|conflict|maintained|derived|retold|exception"}
+         "use": "confirmed|revised|rejected|restored_reason|conflict|maintained|derived|retold|exception|same_event"}
       ]
     }
   ]
@@ -133,6 +134,12 @@ reason и residues=[]. Иначе no_residue=false, reason=null и 1..4 residues
 исключение. Отвергнутое предложение само по себе ничего не заменяет.
 retold обозначает пересказ того же события, derived — вывод из основания
 (перечисли независимые основания), restored_reason — воспоминание о мотиве.
+Если выяснилось, что несколько прежних сообщений описывают одно исходное
+свидетельство, дай отдельный updated_belief с двумя или более ссылками
+same_event только на эти сообщения. Сходства выводов для этого недостаточно.
+При возражении укажи conflict на позицию и, если явно использовано прежнее
+знание об источнике, derived на это основание. Получение возражения ещё
+не означает, что агент пересмотрел своё решение.
 Чужой лимит или вынужденная пауза не доказывают собственный выбор.
 Для осознанного выбора укажи свидетельство из ответа или вызова инструмента.
 Не считай собственное повторение внешним подтверждением.
@@ -143,7 +150,12 @@ retold обозначает пересказ того же события, deriv
 Каждая запись содержит name (точное имя из content), kind (person, agent,
 organization, system, project, place, group, idea, other), aspect (fact,
 experience, attitude, expectation, intention, obligation, conflict, affect,
-ability, limitation, change), origin (observed, reported, inferred, unknown).
+ability, limitation, change, source), origin (observed, reported, inferred, unknown).
+Для явно названного автора сведений или прогноза укажи aspect=source.
+Не присваивай эту роль предмету сообщения, посреднику или предполагаемому автору.
+Отметь область отдельным объектом, если она известна. Независимую проверку
+прогноза свяжи с самим прогнозом через confirmed или rejected. Не оценивай
+репутацию автора и не выдавай его повторное утверждение за проверку.
 Для подтверждённого опыта самого агента используй name="@self" и kind="self".
 Исполнение или отмену обещания обозначай как change. Если показано прежнее
 обязательство и его исполнение или отмена подтверждены, сошлись на этот
@@ -874,6 +886,7 @@ def _validate_response(
                 refs.append(ref)
         if all(ref["source"] == "trace" for ref in refs):
             raise ValueError("trace use requires evidence from the current act")
+        validate_report_links(causal_role, refs)
         residue = {
             "kind": kind,
             "causal_role": causal_role,

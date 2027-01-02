@@ -19,7 +19,7 @@ from styx.engine.inertia import Dynamics, Resistance
 if TYPE_CHECKING:
     from styx.engine.causal_carrier import _Trace
 
-VERSION = "causal_continuation_v3"
+VERSION = "causal_continuation_v4"
 MAX_BRANCHES = 3
 MAX_COORDINATES = 4
 Unit = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
@@ -42,7 +42,7 @@ class Coordinate(_Strict):
 
 
 class Branch(_Strict):
-    basis: Literal["line", "recent", "sustained"]
+    basis: Literal["line", "recent", "sustained", "undirected"]
     points: int = Field(ge=2)
     strength: Unit
     speed: Unit
@@ -55,7 +55,7 @@ class Branch(_Strict):
 
 
 class Continuation(_Strict):
-    status: Literal["insufficient", "withheld", "directed", "sustained", "competing"]
+    status: Literal["insufficient", "withheld", "directed", "sustained", "undirected", "competing"]
     basis: Literal["semantic_roots_1_based"] = "semantic_roots_1_based"
     branches: list[Branch] = Field(default_factory=list, max_length=MAX_BRANCHES)
     tension_roots: list[Index] = Field(default_factory=list, max_length=MAX_COORDINATES)
@@ -82,9 +82,17 @@ class Continuation(_Strict):
             raise ValueError("inconsistent continuation status")
         if (count > 1) != (self.status == "competing"):
             raise ValueError("inconsistent branch count")
-        if count == 1 and (self.branches[0].basis == "sustained") != (self.status == "sustained"):
-            raise ValueError("inconsistent continuation basis")
+        if count == 1:
+            basis = self.branches[0].basis
+            if self.status != (basis if basis in {"sustained", "undirected"} else "directed"):
+                raise ValueError("inconsistent continuation basis")
         for branch in self.branches:
+            if branch.basis == "undirected" and (
+                branch.confidence != 0 or branch.magnitude != 0 or branch.strength or branch.speed
+                or any(c.direction != 0 or c.velocity or c.now != c.next or c.now != c.then
+                       for c in branch.coordinates)
+            ):
+                raise ValueError("movement without a supported direction")
             if any(abs(c.next - c.now - c.velocity) > 0.000002 for c in branch.coordinates):
                 raise ValueError("invalid continuation displacement")
             if len({c.root for c in branch.coordinates}) != len(branch.coordinates):
@@ -154,10 +162,11 @@ def _advance(origin: Point, drift: Point, scale: float) -> Point:
 
 def _project(
     points: list[Point], confidence: float, baseline: Point,
-    response: tuple[int, int, Resistance] | None = None,
+    learned: Resistance | None = None,
+    prior: tuple[float, Resistance | None] | None = None,
 ) -> list[Branch]:
     n = len(points)
-    if n < 2 or not confidence:
+    if n < 2:
         return []
     # Independent roots contribute to the common origin, never to a made-up
     # chronological succession between unrelated acts.
@@ -168,25 +177,27 @@ def _project(
     previous = _slope(points[:-1])
     contrary = trend if _opposed(trend, recent) else previous
     if _opposed(contrary, recent):
-        directions = [("line", contrary), ("recent", recent)]
+        # A new alternative has its own evidence. It must not lend its
+        # confidence to a preceding position that has lost all its support.
+        directions = [
+            ("line", contrary, *(prior or (confidence, learned))),
+            ("recent", recent, confidence, learned),
+        ]
     else:
         combined = {i: 0.75 * trend.get(i, 0) + 0.25 * recent.get(i, 0) for i in now}
-        directions = [("line" if trend or recent else "sustained", combined)]
+        basis = "line" if trend or recent else "sustained"
+        directions = [(basis, combined, confidence, learned)]
 
+    # Set the geometry before scaling or omitting unsupported hypotheses.
+    scale = (n - 1) / n / len(directions)
+    directions = [d for d in directions if round(d[2], 6)]
+    if not directions:
+        directions = [("undirected", dict.fromkeys(now, 0.0), 0.0, learned)]
     branches = []
-    for basis, drift in directions:
-        if response:
-            anchor, challenge, learned = response
-            # Only the contested pair moves toward the learned response.
-            # The shared point and confidence remain unchanged.
-            share = abs(learned.balance)
-            drift = dict(drift)
-            for i, sign in ((anchor, 1), (challenge, -1)):
-                drift[i] = (1 - share) * drift.get(i, 0) + sign * learned.balance
+    for basis, drift, q, stats in directions:
         # The log-weight change of the second step is half that of the first.
         # When evidence is weak or contradictory, both steps get shorter.
-        scale = (n - 1) / n / len(directions)
-        evidence = confidence * scale
+        evidence = q * scale
         strength = evidence * max(max(baseline.values()), max(abs(v) for v in drift.values()))
         # Compute the geometry before applying confidence. Scaling inside
         # the nonlinear tilt would also rotate the resulting displacement.
@@ -196,7 +207,7 @@ def _project(
         )
         delta = {i: first[i] - now[i] for i in now}
         length = math.hypot(*delta.values())
-        velocity = {i: confidence * v for i, v in delta.items()}
+        velocity = {i: q * v for i, v in delta.items()}
         speed = 0.5 * math.fsum(abs(v) for v in velocity.values())
         # Display both poles. Norms and normalisation use the entire basis.
         order = sorted(now, key=lambda i: (-abs(delta[i]), -now[i], i))
@@ -208,10 +219,10 @@ def _project(
                 points=n,
                 strength=round(strength, 6),
                 speed=round(speed, 6),
-                confidence=round(confidence, 6),
-                inertia=response[2].inertia if response else None,
-                transferred=response[2].transferred if response else None,
-                magnitude=round(length * confidence, 6),
+                confidence=round(q, 6),
+                inertia=stats.inertia if stats else None,
+                transferred=stats.transferred if stats else None,
+                magnitude=round(length * q, 6),
                 omitted=len(now) - len(shown),
                 coordinates=[
                     Coordinate(
@@ -220,7 +231,7 @@ def _project(
                         velocity=round(velocity[i], 6),
                         direction=round(delta[i] / length, 6) if length else 0.0,
                         next=round(now[i] + velocity[i], 6),
-                        then=round(now[i] + confidence * (second[i] - now[i]), 6),
+                        then=round(now[i] + q * (second[i] - now[i]), 6),
                     )
                     for i in shown
                 ],
@@ -238,6 +249,14 @@ def _salience(trace: _Trace) -> float:
     return 1 + 0.5 * trace.affect_intensity
 
 
+def _confidence(prior: float, readings: list[float], learned: Resistance | None) -> float:
+    """Net support per unit of positive evidence. Doubt cannot invent an alternative."""
+    balance = learned.balance if learned else 0.0
+    support = (1 + balance) * math.fsum(q for q in readings if q > 0)
+    loss = (1 - balance) * math.fsum(-q for q in readings if q < 0)
+    return max(0.0, (prior + support - loss) / (1 + support))
+
+
 def extrapolate(roots: list[_Trace], *, dynamics: Dynamics | None = None) -> dict:
     """Collapse siblings from one act. Follow edges, never arbitrary row order."""
     if len(roots) < 2:
@@ -245,7 +264,6 @@ def extrapolate(roots: list[_Trace], *, dynamics: Dynamics | None = None) -> dic
     # Transform roots represent the retained result, not extra copies of
     # subsumed experience. Use distinct namespaces for acts and transforms.
     dynamics = dynamics or Dynamics()
-    coordinates = {}
     group = {
         r.trace_id: ("act", r.cognitive_act_id)
         if r.line_provenance == "validated_act_residue"
@@ -256,17 +274,27 @@ def extrapolate(roots: list[_Trace], *, dynamics: Dynamics | None = None) -> dic
     meanings = {}
     masses = defaultdict(lambda: defaultdict(float))
     evidence = defaultdict(list)
+    readings = defaultdict(list)
     tensions = []
     for rank, trace in enumerate(roots, 1):
         key = group[trace.trace_id]
         parents[key].update(group[p] for p in trace.predecessor_ids if p in group)
+        if trace.trace_id in dynamics.measurements:
+            anchor, sign = dynamics.measurements[trace.trace_id]
+            if anchor in group:
+                support = dynamics.ground_share.get(trace.trace_id, 1.0)
+                readings[anchor].append(sign * trace.confidence * support)
+            if trace.trace_id not in dynamics.inactive and trace.causal_role == "unresolved_tension":
+                tensions.append(rank)
+            continue
         # Repeated evidence for the same meaning reinforces that coordinate.
         if trace.trace_id in dynamics.inactive:
             continue
         index = meanings.setdefault((trace.causal_role, trace.content_hash), rank)
-        coordinates[trace.trace_id] = index
         masses[key][index] += _salience(trace)
         evidence[key].append(trace.confidence)
+        if trace.trace_id in dynamics.ground_share:
+            readings.setdefault(trace.trace_id, [])
         if trace.causal_role == "unresolved_tension" and index not in tensions:
             tensions.append(index)
 
@@ -285,7 +313,16 @@ def extrapolate(roots: list[_Trace], *, dynamics: Dynamics | None = None) -> dic
         if key in reachable:
             predecessors.update(parents[key])
             reachable.update(parents[key])
-    tips = [key for key in masses if key not in predecessors and depth[key] >= 2]
+    learned_by_anchor = {stat.anchor: stat for stat in dynamics.resistance.values()}
+    # Omit attribution on a mixed act rather than weakening all its siblings.
+    # A report can itself be confirmed. It has no position to update, even
+    # if its act also contains a different position. Do not create empty
+    # evidence buckets while checking for an eligible target.
+    measured = {
+        group[a]: a for a in readings
+        if a not in dynamics.measurements and len(evidence.get(group[a], ())) == 1
+    }
+    tips = [key for key in masses if key not in predecessors and (depth[key] >= 2 or key in measured)]
     if len(tips) > MAX_BRANCHES:
         return unavailable(withheld=True)
 
@@ -297,6 +334,15 @@ def extrapolate(roots: list[_Trace], *, dynamics: Dynamics | None = None) -> dic
         for index, value in values.items():
             origin[index] += value
     baseline = _normalise(origin)
+
+    def supported(key, mean):
+        q = min(reliability[key], mean)
+        anchor = measured.get(key)
+        if not anchor:
+            return q, None
+        learned = learned_by_anchor.get(anchor)
+        remaining = dynamics.ground_share.get(anchor, 1.0)
+        return _confidence(q * remaining, readings[anchor], learned), learned
 
     branches = []
     for tip in tips:
@@ -315,35 +361,34 @@ def extrapolate(roots: list[_Trace], *, dynamics: Dynamics | None = None) -> dic
             for i, value in distributions[key].items():
                 layers[depth[key] - 1][i] += value
         layers = [layer for layer in layers if layer]
+        # A report measures the existing position, never a successor to it.
+        # With only an initial position and a report the position is stationary.
+        if len(layers) == 1 and tip in measured:
+            layers.append(layers[0])
         if len(layers) < 2:
             continue
         points = [_normalise(layer) for layer in layers]
         # An uncertain last observation must not acquire the mean confidence
         # of a much longer history. Identical sibling paths are one hypothesis.
-        confidence = min(reliability[tip], math.fsum(confidences) / len(confidences))
-        # Use only a single explicit conflict on this tip, with its prior
-        # position in the same retained causal path.
-        candidates = [
-            (coordinates[effect.anchor], coordinates[k], effect)
-            for k, effect in dynamics.resistance.items()
-            if k in coordinates and effect.anchor in coordinates
-            and group[k] == tip and group[effect.anchor] in ancestors
-            and coordinates[k] != coordinates[effect.anchor]
-            and coordinates[k] in baseline and coordinates[effect.anchor] in baseline
-        ]
-        response = candidates[0] if len(candidates) == 1 else None
-        for branch in _project(points, confidence, baseline, response):
+        total = math.fsum(confidences)
+        confidence, learned = supported(tip, total / len(confidences))
+        prior = None
+        if len(points) >= 3:
+            earlier = [k for k in ancestors if k != tip and k in distributions]
+            latest = max(depth[k] for k in earlier)
+            previous = [k for k in earlier if depth[k] == latest]
+            if len(previous) == 1 and previous[0] in measured:
+                prior = supported(previous[0], (total - reliability[tip]) / len(earlier))
+        for branch in _project(points, confidence, baseline, learned, prior):
             if branch not in branches:
                 branches.append(branch)
     if not branches:
         return unavailable()
     if len(branches) > MAX_BRANCHES:
         return unavailable(withheld=True)
-    status = (
-        "competing"
-        if len(branches) > 1
-        else ("sustained" if branches[0].basis == "sustained" else "directed")
-    )
+    status = "competing" if len(branches) > 1 else branches[0].basis
+    if status in {"line", "recent"}:
+        status = "directed"
     return Continuation(
         status=status, branches=branches, tension_roots=tensions[:MAX_COORDINATES]
     ).model_dump()

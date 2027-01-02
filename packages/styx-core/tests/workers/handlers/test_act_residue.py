@@ -946,6 +946,36 @@ def test_retry_sweep_reconciles_pending_ledger_with_failed_sole_task(
         assert cur.fetchone() == ("pending", 1, "pending", 2)
 
 
+def test_event_identity_requires_two_distinct_visible_reports_and_no_other_subject():
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    coords = ActCoordinates(frozenset(), frozenset(), frozenset({0}), frozenset(), frozenset({a, b}))
+    first = {"source": "trace", "use": "same_event", "memory_id": a}
+    second = {**first, "memory_id": b}
+    current = {"source": "action", "ordinal": 0}
+    for links in [[first], [first, first], [first, {**second, "use": "confirmed"}]]:
+        with pytest.raises(ValueError, match="same_event"):
+            _validate_response(
+                _residue_response(causal_role="updated_belief", evidence_refs=[current, *links]),
+                coords,
+            )
+    with pytest.raises(ValueError, match="same_event"):
+        _validate_response(_residue_response(evidence_refs=[current, first, second]), coords)
+
+
+def test_source_name_must_come_from_cited_external_input():
+    hint = {"name": "Elena", "kind": "person", "aspect": "source", "origin": "reported"}
+    response = _residue_response(
+        content="Elena predicts rain", world=[hint], evidence_refs=[{"source": "action", "ordinal": 0}]
+    )
+    evidence = {"actions": [
+        {"ordinal": 0, "kind": "result", "content": "Rain tomorrow"},
+        {"ordinal": 1, "kind": "result", "content": "Elena predicts rain"},
+    ]}
+    assert not _normalise_residues(response["residues"], evidence)[0]["world"]
+    evidence["actions"][0]["content"] = "Elena predicts rain"
+    assert _normalise_residues(response["residues"], evidence)[0]["world"] == [hint]
+
+
 def test_world_tags_survive_worker_without_becoming_new_evidence(monkeypatch):
     raw = _raw_input(uuid.uuid4())
     calls = _install_storage(monkeypatch, raw)

@@ -1,17 +1,19 @@
 # styx-hermes
 
-Релиз [`v1.0.33`](https://github.com/colibri11/styx/releases/tag/v1.0.33)
-включает `styx-hermes 1.11.5` и `styx-core 1.16.0`.
-Адаптер проверен с Hermes Agent **v1.0.2** и **v1.1.2**.
+Релиз [`v1.0.34`](https://github.com/colibri11/styx/releases/tag/v1.0.34)
+включает `styx-hermes 1.11.6` и `styx-core 1.17.0`.
+Текущий адаптер проверен с [Hermes Agent v1.1.3](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.3) на коммите `2973acab88a1`.
 
-[Вектор воли](https://github.com/colibri11/styx/blob/v1.0.33/docs/WILL.md) вычисляется в ядре без обращения к модели Hermes.
+Hermes показывает результат предварительного поиска в `MemoryManager.recall_outcomes()`. В обычном ходе Styx передаёт контекст через `pre_llm_call` один раз. Поэтому для пустого `prefetch` ожидается `no_match`, а при пропуске поиска — `skipped`. Наличие контекста Styx проверяйте по фактическому запросу к модели.
+
+[Вектор воли](https://github.com/colibri11/styx/blob/v1.0.34/docs/WILL.md) вычисляется в ядре без обращения к модели Hermes.
 При открытом противоречии ядро учитывает проверенный опыт из связанных областей. Новых настроек для этого не требуется.
 
-[Память об объектах мира](https://github.com/colibri11/styx/blob/v1.0.33/docs/WORLD.md) поступает в текущий ход и в
+[Память об объектах мира](https://github.com/colibri11/styx/blob/v1.0.34/docs/WORLD.md) поступает в текущий ход и в
 штатный механизм сжатия Hermes. Команда `styx-hermes-import` проверяет
 исходный профиль локально. Отправка в Styx требует флага `--apply`.
 
-[Выбор модели по типу задачи и ночной исполнитель](https://github.com/colibri11/styx/blob/v1.0.33/docs/SLEEP.md).
+[Выбор модели по типу задачи и ночной исполнитель](https://github.com/colibri11/styx/blob/v1.0.34/docs/SLEEP.md).
 Слоты наследуют `auxiliary.styx_memory`. Команда `styx-hermes-executor`
 обслуживает один профиль без открытого чата. Для оценки важности Hermes
 получает JSON Schema. При включённом сне один запрос за цикл может уйти
@@ -44,7 +46,7 @@ Hermes.
 ### Размер вставки памяти
 
 Адаптер учитывает `hooks.output_spill.max_chars` активного профиля Hermes.
-Без явного лимита Hermes v1.1.2 рассчитывает бюджет по окну модели.
+Без явного лимита Hermes v1.1.3 рассчитывает бюджет по окну модели.
 Styx ограничивает вставку 16 000 символами и при отсутствии привязки к
 текущей сессии использует нижний предел Hermes в 8 000. Ядро добавляет
 найденные записи по порядку релевантности, пока они помещаются. Для профиля,

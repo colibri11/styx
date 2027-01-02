@@ -62,6 +62,7 @@ class StyxConfig:
     affective_transition_timeout_s: float = 8.0
     # Atomic cognitive envelope bounds (wave 37).  These cap data returned to
     # host adapters independently of their own transport limits.
+    cognition_memory_format: str = field(default="full", kw_only=True)
     cognition_recall_limit: int = 8
     cognition_pending_limit: int = 16
     cognition_observation_pending_cap: int = 1024
@@ -480,6 +481,7 @@ def load(hermes_home: str | os.PathLike[str] | None = None) -> StyxConfig:
         "sentiment_timeout_s",
         "affective_transition_enabled",
         "affective_transition_timeout_s",
+        "cognition_memory_format",
         "cognition_recall_limit",
         "cognition_pending_limit",
         "cognition_observation_pending_cap",
@@ -630,6 +632,9 @@ def load(hermes_home: str | os.PathLike[str] | None = None) -> StyxConfig:
     embedding_backend = merged.get("embedding_backend", "ollama" if legacy_ollama or merged.get("embedding_url") else "local")
     llm_backend = merged.get("llm_backend", "ollama" if legacy_ollama or merged.get("llm_url") else "host")
     llm_json_format = merged.get("llm_json_format", "json_schema")
+    memory_format = merged.get("cognition_memory_format", "full")
+    if memory_format not in ("full", "brief_v1"):
+        raise ValueError("cognition_memory_format must be full or brief_v1")
     if embedding_backend == "local" and int(merged.get("embedding_dim", 768)) != 768:
         raise ValueError("Internal embeddings require 768 dimensions")
     if embedding_backend not in ("local", "ollama", "openai"):
@@ -708,6 +713,7 @@ def load(hermes_home: str | os.PathLike[str] | None = None) -> StyxConfig:
         affective_transition_timeout_s=float(
             merged.get("affective_transition_timeout_s", 8.0)
         ),
+        cognition_memory_format=memory_format,
         cognition_recall_limit=max(
             1, min(8, int(merged.get("cognition_recall_limit", 8)))
         ),
@@ -1083,6 +1089,7 @@ def _read_env() -> dict[str, Any]:
             if os.environ.get("STYX_AFFECTIVE_TRANSITION_TIMEOUT_S")
             else None
         ),
+        "cognition_memory_format": os.environ.get("STYX_COGNITION_MEMORY_FORMAT"),
         "cognition_recall_limit": (
             int(os.environ["STYX_COGNITION_RECALL_LIMIT"])
             if os.environ.get("STYX_COGNITION_RECALL_LIMIT") else None

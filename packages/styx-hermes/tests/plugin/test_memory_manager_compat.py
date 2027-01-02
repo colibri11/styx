@@ -34,6 +34,18 @@ def _manager_with_provider() -> tuple[MemoryManager, StyxMemoryProvider, _FakeCl
     return manager, provider, client
 
 
+def test_canonical_context_does_not_appear_twice_in_hermes_recall() -> None:
+    """Hermes 1.1.3 records a content-free outcome for every provider."""
+    from agent.memory_provider import RecallOutcome
+
+    manager, provider, client = _manager_with_provider()
+    assert manager.prefetch_all("Which route did we choose?", session_id="physical") == ""
+    assert manager.recall_outcomes() == {provider.name: RecallOutcome.NO_MATCH}
+    manager.skip_prefetch()
+    assert manager.recall_outcomes() == {provider.name: RecallOutcome.SKIPPED}
+    assert not client.assemble_calls
+
+
 def test_styx_stays_legacy_checkpoint_v1() -> None:
     manager, provider, _ = _manager_with_provider()
     assert provider.pre_compress_checkpoint_api_version == 1

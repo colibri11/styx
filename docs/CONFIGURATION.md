@@ -181,6 +181,7 @@ OpenClaw по умолчанию вызывает провайдера напр�
 
 | Var | Default | Назначение |
 |---|---|---|
+| `STYX_COGNITION_MEMORY_FORMAT` | `full` | Формат памяти для новых ходов Hermes и OpenClaw. Значение `brief_v1` включает [компактное представление](HTTP_API.md#компактная-память) готовых проекций. Ключ в `styx.json` — `cognition_memory_format`. |
 | `STYX_COGNITION_RECALL_LIMIT` | `8` | Максимум live eligible subjective traces в reconstruction одного fenced preturn; clamp 1..8. |
 | `STYX_COGNITION_PENDING_LIMIT` | `16` | Совместимый верхний предел выдачи pending observations; clamp 1..16, effective hard cap snapshot/prompt — 4. |
 | `STYX_COGNITION_OBSERVATION_PENDING_CAP` | `1024` | Per-agent backpressure bound durable observation inbox; clamp 1..100000. При достижении cap ingest возвращает `429` и `Retry-After`, не удаляя старые observations. |

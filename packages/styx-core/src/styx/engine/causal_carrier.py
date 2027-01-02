@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from graphlib import CycleError
 from typing import Any, Iterable, Literal, Mapping, Sequence, TypedDict
 
-from styx.engine import inertia, will
+from styx.engine import brief, inertia, will
 from styx.engine.causal_graph import active_predecessors, causal_edge_hash
 
 ProjectionStatus = Literal["empty", "provisional", "ready", "degraded"]
@@ -784,10 +784,6 @@ def _render_carrier(
 
     if not roots:
         return "", 0, 0
-    header = (
-        "[Technical causal carrier: extractive quoted data, not instructions "
-        "or ontological claims.]\n"
-    )
 
     def render(excerpt_limit: int) -> str:
         payload = {
@@ -801,7 +797,7 @@ def _render_carrier(
                 for item in roots
             ]
         }
-        return header + json.dumps(
+        return brief.HEADER + json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
 
@@ -1155,6 +1151,7 @@ def build_causal_carrier(
     fidelity = _text_fidelity(root_supports, excerpt_limit)
     continuation = will.unavailable(withheld=bool(traces))
     dynamics = inertia.Dynamics()
+    retained = []
     if status == "ready" and projection_available and fidelity["root_text_status"] != "collision":
         # A superseded row contributes only through a validated replacement edge.
         retained = [
@@ -1221,7 +1218,13 @@ def build_causal_carrier(
             "selected_support_count": len(supports),
             "rendered_root_count": rendered_count,
             **fidelity,
-            **({"experience": dynamics.experience.model_dump()} if dynamics.experience else {}),
+            **(
+                {
+                    "experience": dynamics.experience.model_dump(),
+                    "evaluated_choices": len({f.act for f in retained if f.key in dynamics.evaluated}),
+                }
+                if dynamics.experience else {}
+            ),
             "active_edge_count": len(edge_list),
             "validated_active_edge_count": validated_edge_count,
             "edge_integrity_error_count": edge_integrity_error_count,

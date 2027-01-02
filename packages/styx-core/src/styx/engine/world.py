@@ -12,6 +12,7 @@ Kind = Literal[
     "person", "agent", "organization", "system", "project", "place", "group", "idea", "other", "self"
 ]
 Aspect = Literal[
+    "source",
     "fact",
     "experience",
     "attitude",

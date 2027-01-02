@@ -96,7 +96,7 @@ def _hermes_prompt_limit(session_id: str) -> int | None:
         from agent.subagent_lifecycle import get_active_subagent_parent
         from tools.results import budget_for_context_window
 
-        # Mirror Hermes 1.1.2 turn_context. Outside a bound turn (or in
+        # Mirror Hermes 1.1.3 turn_context. Outside a bound turn (or in
         # another session), use the smallest possible host budget.
         agent = get_active_subagent_parent()
         window = 1

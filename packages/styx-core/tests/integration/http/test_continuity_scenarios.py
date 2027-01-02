@@ -52,7 +52,9 @@ def _record_decision(client, dsn, agent, key, content, *, snapshot=None, source=
 @pytest.mark.parametrize("host", ["hermes", "openclaw"])
 @pytest.mark.parametrize("small", [False, True])
 @pytest.mark.parametrize("passed", [False, True])
-def test_revised_constraint_after_restart_on_host(stack, host, small, passed, monkeypatch, tmp_path):
+@pytest.mark.parametrize("brief", [False, True])
+def test_revised_constraint_after_restart_on_host(stack, host, small, passed, brief, monkeypatch, tmp_path):
+    monkeypatch.setenv("STYX_COGNITION_MEMORY_FORMAT", "brief_v1" if brief else "full")
     client, dsn = stack
     agent, session = str(uuid.uuid4()), str(uuid.uuid4())
     scope = dict(agent_id=agent, session_id=session)
@@ -121,6 +123,8 @@ def test_revised_constraint_after_restart_on_host(stack, host, small, passed, mo
                      if host == "hermes" else _openclaw_wire(fetch, agent, session, small))
     frozen, = captured
     assert frozen["continuity_freshness"]["timed_out"] == small
+    visible = json.loads(frozen["system_prompt_addition"].splitlines()[1])
+    assert (visible.get("memory_format") == "brief_v1") == (brief and not small)
     assert wire.count(frozen["system_prompt_addition"]) == 1
     assert "missing certificate" not in wire and "until inspection" not in wire
     assert outcome in wire and ("HOLD" if passed else "RELEASE") not in wire
@@ -438,7 +442,7 @@ def test_will_is_measurable_offline_and_frozen_until_next_act(stack, monkeypatch
     assert before == counts()
     hypothesis = current["continuation"]
     assert hypothesis["status"] == "directed"
-    assert current["computation_version"] == "causal_continuation_v3"
+    assert current["computation_version"] == "causal_continuation_v4"
     assert "embedding" not in current
     assert client.get("/cognition/will", params={"agent_id": "other"}).status_code == 404
 

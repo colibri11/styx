@@ -21,6 +21,8 @@ from psycopg.types.json import Jsonb
 from styx.engine import will as volition
 
 WILL_COMPUTATION_VERSION = volition.VERSION
+# Invalidate derived v3 projections without modifying issued turn snapshots.
+_EXPERIENCE_REVISION = 4
 MAX_SUPPORTS = 8
 MAX_PENDING = 16
 MAX_PRESENTED_PENDING = 4
@@ -338,6 +340,7 @@ def ensure_will_projection(
             if (
                 cached is not None and cached["computation_version"] == WILL_COMPUTATION_VERSION
                 and (cached["carrier_payload"] or {}).get("world_version") == world_version
+                and cached["carrier_payload"].get("experience_revision") == _EXPERIENCE_REVISION
                 and "continuation" in cached["carrier_payload"]
                 and "causal_frontier" in cached["carrier_payload"]
                 and (cached["carrier_payload"].get("diagnostics") or {}).get("algorithm_version")
@@ -484,6 +487,7 @@ def ensure_will_projection(
             frontier = [node for node in frontier if node in tips]
         carrier_payload = {
             "world_version": world_version,
+            "experience_revision": _EXPERIENCE_REVISION,
             "causal_frontier": frontier,
             "base_projection_status": base_status,
             "continuation": carrier["continuation"],
